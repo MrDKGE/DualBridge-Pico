@@ -1,0 +1,407 @@
+"""Run against the Pico 2 W Release ELF. No physical device is accessed."""
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+from elftools.elf.elffile import ELFFile
+from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_MCLASS, UC_MODE_THUMB
+from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_SP
+
+STACK = 0x20081000
+STOP = 0x103FFFF0
+BUF = 0x20070000
+SETTINGS = 0x103FC000  # 4 MiB Pico 2 W with SDK 2.3.1
+DS4, DS5 = 1, 2
+COLORS = (b"\x00\xff\x00", b"\x00\x00\xff", b"\xff\x00\x00")
+INTERVALS = (4, 2, 1)
+ON_INPUT = "_Z10on_bt_data12CHANNEL_TYPEPht"
+MODE = "_ZN12_GLOBAL__N_14modeE"
+
+cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+cpu.mem_map(0x10000000, 0x400000)
+cpu.mem_map(0x20000000, 0x90000)
+cpu.mem_map(0x40000000, 0x200000)
+cpu.mem_write(SETTINGS, b"\xff" * 4096)
+
+with Path(sys.argv[1] if len(sys.argv) > 1 else "build/DualBridgePico.elf").open("rb") as file:
+    elf = ELFFile(file)
+    for segment in elf.iter_segments():
+        if segment["p_type"] == "PT_LOAD" and segment["p_filesz"]:
+            cpu.mem_write(segment["p_vaddr"], segment.data())
+    sym = {s.name: s["st_value"] for s in elf.get_section_by_name(".symtab").iter_symbols()}
+
+
+def call(name, *args):
+    for i, value in enumerate(args[:4]):
+        cpu.reg_write(UC_ARM_REG_R0 + i, value)
+    for i, value in enumerate(args[4:]):
+        cpu.mem_write(STACK + 4 * i, struct.pack("<I", value))
+    cpu.reg_write(UC_ARM_REG_SP, STACK)
+    cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
+    cpu.emu_start(sym[name] | 1, STOP, count=100000)
+    assert cpu.reg_read(UC_ARM_REG_PC) == STOP, name
+    return cpu.reg_read(UC_ARM_REG_R0)
+
+
+def mock(name, fn):
+    def intercept(machine, address, size, data):
+        result = fn(machine.reg_read(UC_ARM_REG_R0), machine.reg_read(UC_ARM_REG_R1))
+        machine.reg_write(UC_ARM_REG_R0, result)
+        machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+
+    address = sym[name] & ~1
+    cpu.hook_add(UC_HOOK_CODE, intercept, begin=address, end=address)
+
+
+def byte(name, value):
+    cpu.mem_write(sym[name], bytes([value]))
+
+
+def select(model, mode):
+    byte("model", model)
+    byte(MODE, mode)
+
+
+def capture(queue, ptr):
+    # GCC can inline bt_write. Capture the completed send_element either way.
+    size = struct.unpack("<I", cpu.mem_read(ptr + 672, 4))[0]
+    assert 5 <= size <= 672
+    frame = bytes(cpu.mem_read(ptr, size))
+    assert frame[0] == 0xA2
+    assert zlib.crc32(frame[:-4]) == int.from_bytes(frame[-4:], "little")
+    sent.append(frame[1:])
+    # Simulate a full queue instead of starting the BTstack radio pump.
+    return 0
+
+
+def allocate(size, unused):
+    global heap
+    ptr = heap
+    heap += (size + 7) & ~7
+    assert heap < BUF
+    return ptr
+
+
+button_pressed = False
+
+
+def flash_execute(callback, page):
+    if callback == sym["_ZL14button_read_cbPv"]:
+        cpu.mem_write(page, bytes([button_pressed]))
+        return 0
+    # Keep the firmware's actual serialization, readback and CRC validation.
+    if flash_ok:
+        cpu.mem_write(SETTINGS, bytes(cpu.mem_read(page, 256)))
+    return 0 if flash_ok else 1
+
+
+heap = 0x20040000
+sent = []
+flash_ok = True
+for key in ["__wrap_puts", "__wrap_printf", "puts", "printf", "stdio_puts", "stdio_printf",
+            "_ZdlPv", "_ZdlPvj", "_ZN3ds45beginEv", "_Z13usb_reconnectv"]:
+    if key in sym:
+        mock(key, lambda a, b: 0)
+
+mock("_Znwj", allocate)
+mock("flash_safe_execute", flash_execute)
+mock("queue_try_add", capture)
+call("_GLOBAL__sub_I_bt_inquiring")
+# Avoid rehashing, which otherwise needs the RP2350 double coprocessor.
+cpu.mem_write(sym["feature_data"] + 20, struct.pack("<I", 100))
+cpu.mem_write(sym["_ZL16bt_data_callback"], struct.pack("<I", sym[ON_INPUT] | 1))
+for cid, label in [(1, "_ZL15hid_control_cid"), (2, "_ZL17hid_interrupt_cid")]:
+    cpu.mem_write(sym[label], struct.pack("<H", cid))
+handler = next(k for k in sym if "l2cap_packet_handler" in k and k.startswith("_ZL"))
+
+
+def packet(cid, data):
+    cpu.mem_write(BUF, data)
+    call(handler, 6, cid, BUF, len(data))
+
+
+def check_descriptors(model, jack=False, edge=False):
+    byte("_ZN3ds413audio_exposedE", jack)
+    byte("is_dse", edge)
+    for mode, interval in enumerate(INTERVALS):
+        select(model, mode)
+        device = cpu.mem_read(call("tud_descriptor_device_cb"), 18)
+        vid, pid = struct.unpack_from("<HH", device, 8)
+        expected = 0x09CC if model == DS4 else (0x0DF2 if edge else 0x0CE6)
+        assert (vid, pid) == (0x054C, expected)
+        names = {0x09CC: "Wireless Controller", 0x0CE6: "DualSense Wireless Controller",
+                 0x0DF2: "DualSense Edge Wireless Controller"}
+        for idx, text in [(1, "Sony Interactive Entertainment"), (2, names[pid])]:
+            addr = call("tud_descriptor_string_cb", idx, 0x0409)
+            encoded = text.encode("utf-16le")
+            assert cpu.mem_read(addr, len(encoded) + 2) == bytes([len(encoded) + 2, 3]) + encoded
+        assert call("tud_descriptor_string_cb", 3, 0x0409) == 0
+        addr = call("tud_descriptor_configuration_cb", 0)
+        length = struct.unpack("<H", cpu.mem_read(addr + 2, 2))[0]
+        data = cpu.mem_read(addr, length)
+        assert data[4] == (1 if model == DS4 and not jack else 4)
+        i, hidlen = 0, 0
+        hid = False
+        endpoints, audio, classes = [], [], []
+        while i < length:
+            size, kind = data[i:i + 2]
+            assert size > 1 and i + size <= length
+            if kind == 4:
+                classes.append(data[i + 5])
+                hid = data[i + 5] == 3
+            if kind == 5:
+                if hid:
+                    endpoints.append(data[i + 6])
+                else:
+                    audio.append(struct.unpack_from("<H", data, i + 4)[0])
+            if kind == 33:
+                hidlen = struct.unpack_from("<H", data, i + 7)[0]
+            i += size
+        assert classes.count(3) == 1 and set(classes) <= {1, 3}
+        assert endpoints == [interval, interval]
+        assert audio == ([392, 196] if model == DS5 else ([132, 34] if jack else []))
+        assert hidlen == (507 if model == DS4 else (405 if edge else 289))
+        report = cpu.mem_read(call("tud_hid_descriptor_report_cb", 0), hidlen)
+        assert report[-1] == 0xC0
+        for rid in range(0xF6, 0xFC):
+            assert bytes([0x85, rid]) not in report
+            assert call("tud_hid_get_report_cb", 0, rid, 3, BUF, 63) == 0
+            sent.clear()
+            cpu.mem_write(BUF, bytes([1]) + bytes(62))
+            call("tud_hid_set_report_cb", 0, rid, 3, BUF, 63)
+            assert not sent and call("_Z16rate_interval_msv") == interval
+    print(f"USB {pid:04X} jack={jack}: HID, audio and all polling intervals OK")
+
+
+def check_input_output(model):
+    select(model, 1)
+    payload = bytes(range(20)) + bytes(43)
+    if model == DS4:
+        header, target, rid, out_id, size = b"\xa1\x11\xc0\0", "_ZL4pad4", 5, 0x11, 31
+    else:
+        header, target, rid, out_id, size = b"\xa1\x31\x01", "interrupt_in_data", 2, 0x31, 47
+    cpu.mem_write(BUF, header + payload + bytes(13))
+    call(ON_INPUT, 0, BUF, 79)
+    assert cpu.mem_read(sym[target], 63) == payload
+    for ctrl in (False, True):
+        data = bytes([0, 0, 50, 80]) + bytes(size - 4)
+        cpu.mem_write(BUF, data if ctrl else bytes([rid]) + data)
+        sent.clear()
+        call("tud_hid_set_report_cb", 0, rid if ctrl else 0, 2 if ctrl else 0, BUF, size if ctrl else size + 1)
+        assert sent[-1][0] == out_id and sent[-1][5:7] == data[2:4]
+    print(f"Model {model}: input and both rumble output paths OK")
+
+
+def check_display(model, mode):
+    select(0, mode)
+    sent.clear()
+    call("_Z10rate_resetv")
+    packet(1, b"\xa3\x05" + bytes(range(40)))
+    assert cpu.mem_read(sym["model"], 1) == bytes([0])
+    if model == DS4:
+        packet(2, b"\xa1\x11\xc0\0" + bytes(range(63)) + bytes(12))
+        assert call("tud_hid_get_report_cb", 0, 2, 3, BUF, 36) == 36
+        assert cpu.mem_read(BUF, 36) == bytes([0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 8, 9, 14, 15, 10, 11]) + bytes(range(16, 36))
+    else:
+        packet(1, b"\xa3\x20" + bytes(63))
+    assert cpu.mem_read(sym["model"], 1) == bytes([model])
+    offset = 8 if model == DS4 else 48
+    assert sent[-1][offset:offset + 3] == COLORS[mode]
+    data = bytearray(47)
+    data[2:4] = b"xy"
+    if model == DS4:
+        data[0] = 6
+        data[8:10] = bytes([5, 12])
+        rgb = 5
+    else:
+        data[1] = 4
+        rgb = 44
+    data[rgb:rgb + 3] = b"abc"
+    cpu.mem_write(BUF, bytes(data))
+    call("_Z15rate_filter_ds4Ph" if model == DS4 else "_Z11rate_filterR12SetStateData", BUF)
+    assert cpu.mem_read(BUF + rgb, 3) == COLORS[mode]
+    assert cpu.mem_read(BUF + 2, 2) == b"xy"
+    for _ in range(49):
+        call("_Z9rate_tickv")
+    assert sent[-1][offset:offset + 3] == COLORS[mode]
+    call("_Z9rate_tickv")
+    assert sent[-1][offset:offset + 3] == b"abc"
+    if model == DS4:
+        assert sent[-1][11:13] == bytes([5, 12])
+    call("_Z9rate_showv")
+    assert sent[-1][offset:offset + 3] == COLORS[mode]
+    print(f"Model {model}: automatic display, restore and manual check OK at {1000 // INTERVALS[mode]} Hz")
+
+
+def check_settings(model):
+    global flash_ok
+    select(model, 1)
+    for flash_ok, expected in [(False, 1), (True, 2), (True, 0), (True, 1)]:
+        sent.clear()
+        call("_Z10rate_cyclev")
+        assert call("_Z16rate_interval_msv") == INTERVALS[expected]
+        if not flash_ok:
+            assert not sent
+            continue
+        record = cpu.mem_read(SETTINGS, 12)
+        assert struct.unpack("<III", record) == (0x33524244, expected, zlib.crc32(record[:8]))
+        byte(MODE, 0)
+        call("_Z9rate_initv")
+        assert call("_Z16rate_interval_msv") == INTERVALS[expected]
+    cpu.mem_write(SETTINGS + 4, bytes(4))  # invalidate CRC
+    assert call("_Z9load_ratev") == 1
+    print(f"Model {model}: save, reload, failed save and invalid CRC OK")
+
+
+def check_handoff():
+    # Feed Bluetooth events to the compiled handlers and drive BOOTSEL at 10 Hz.
+    hci = next(k for k in sym if k.startswith("_ZL") and "hci_packet_handler" in k)
+    events = []
+    now = 100
+
+    def timer(a, b):
+        cpu.reg_write(UC_ARM_REG_R1, 0)
+        return now
+
+    def event(callback, code, payload):
+        data = bytes([code, len(payload)]) + payload
+        cpu.mem_write(BUF, data)
+        call(callback, 4, 0, BUF, len(data))
+
+    def observe(name):
+        def record(a, b):
+            events.append((name, a))
+            return 0
+        mock(name, record)
+
+    mock("time_us_64", timer)
+    for name in ("gap_disconnect", "gap_connectable_control", "gap_discoverable_control",
+                 "gap_inquiry_start", "gap_inquiry_stop", "gap_request_security_level",
+                 "hci_send_cmd", "tud_disconnect", "l2cap_create_channel"):
+        observe(name)
+    for name in ("tud_suspended", "cyw43_arch_gpio_put", "queue_try_remove",
+                 "l2cap_send", "l2cap_get_remote_mtu_for_local_cid", "hci_usable_acl_packet_types"):
+        mock(name, lambda a, b: 0)
+    mock("l2cap_can_send_packet_now", lambda a, b: 1)
+
+    click, poll = "_Z23bt_bootsel_click_actionv", "_Z10probe_taskv"
+    ds4, ds5 = bytes(range(1, 7)), bytes(range(7, 13))
+    request = bytes([8, 5, 0, 1])  # peripheral, ACL
+    select(DS5, 1)
+    cpu.mem_write(sym["_ZL10acl_handle"], struct.pack("<H", 7))
+
+    def button(pressed, samples=1):
+        global button_pressed
+        nonlocal now
+        button_pressed = pressed
+        for _ in range(samples):
+            now += 100_000
+            call("_Z12button_checkv")
+
+    def switch(handle):
+        button(True)
+        button(False, 6)
+        assert events[-1] == ("gap_disconnect", handle)
+        event(hci, 0x05, struct.pack("<BHB", 0, handle, 0x16))  # disconnect complete
+        assert ("gap_connectable_control", 1) in events
+        assert not any(name == "gap_inquiry_start" for name, _ in events)
+        events.clear()
+
+    def connect(addr, handle, pad, pairing=False):
+        event(hci, 0x03, struct.pack("<BH", 0, handle) + addr + b"\x01\x00")
+        assert ("gap_request_security_level", handle) in events
+        call(click)  # second tap while the HID channels are still opening
+        assert not any(name == "gap_inquiry_start" for name, _ in events)
+        event(hci, 0x06, struct.pack("<BH", 0, handle))  # authentication complete
+        event(hci, 0x08, struct.pack("<BHB", 0, handle, 1))  # encryption on
+        for cid, psm in ((1, 0x11), (2, 0x13)):
+            event(handler, 0x70, b"\0" + addr + struct.pack("<HHH", handle, psm, cid) + bytes(12))
+        assert sum(name == "l2cap_create_channel" for name, _ in events) == (2 if pairing else 0)
+        assert not any(name == "hci_send_cmd" for name, _ in events)
+        packet(1, b"\xa3\x05" + bytes(range(40)))
+        if pad == DS4:
+            packet(2, b"\xa1\x11\xc0\0" + bytes(range(63)) + bytes(12))
+        else:
+            packet(1, b"\xa3\x20" + bytes(63))
+        assert cpu.mem_read(sym["model"], 1) == bytes([pad])
+        assert ("gap_connectable_control", 0) in events
+        events.clear()
+
+    switch(7)
+    now += 1_000_000
+    call(poll)
+    event(hci, 0x04, ds4 + request)
+    call(click)  # incoming request received, connection not yet established
+    assert not events, events
+    # A click that began while waiting must not disconnect the newly arrived pad.
+    button(True)
+    button(False)
+    connect(ds4, 8, DS4)
+    button(False, 5)
+    assert not events, events
+    now += 6_000_000
+    call(poll)
+    event(hci, 0xdd, b"\0")  # delayed GAP and raw HCI inquiry completion
+    event(hci, 0x01, b"\0")
+    event(hci, 0x05, struct.pack("<BHB", 0, 7, 0x16))  # stale disconnect
+    assert not events, events
+    check_input_output(DS4)
+
+    switch(8)
+    # A failed connection should leave the fallback scan scheduled.
+    event(hci, 0x04, ds5 + request)
+    event(hci, 0x03, b"\x04\0\0" + ds5 + b"\x01\0")
+    now += 5_100_000
+    call(poll)
+    assert events == [("gap_inquiry_start", 30)], events
+    events.clear()
+    event(hci, 0x04, ds5 + request)
+    events.clear()
+    # Inquiry became active only after the incoming connection request.
+    event(hci, 0x0f, b"\0\x01\x01\x04")
+    assert any(name == "gap_inquiry_stop" for name, _ in events)
+    event(hci, 0xdd, b"\0")
+    connect(ds5, 9, DS5)
+    check_input_output(DS5)
+
+    # A paired DS4 can also reconnect while the radio is already scanning.
+    switch(9)
+    now += 5_100_000
+    call(poll)
+    event(hci, 0x0f, b"\0\x01\x01\x04")
+    event(hci, 0x04, ds4 + request)
+    assert any(name == "gap_inquiry_stop" for name, _ in events)
+    event(hci, 0xdd, b"\0")
+    events.clear()
+    connect(ds4, 10, DS4)
+
+    # A fresh pairing gets exactly one outgoing connection, even if both
+    # discovery completion events arrive. Only this path initiates HID.
+    switch(10)
+    call(click)  # explicit scan while disconnected
+    event(hci, 0x0f, b"\0\x01\x01\x04")
+    event(hci, 0xdc, ds5 + bytes(18) + b"\x09DualSense")
+    assert any(name == "gap_inquiry_stop" for name, _ in events)
+    event(hci, 0xdd, b"\0")
+    event(hci, 0x01, b"\0")
+    assert [arg for name, arg in events if name == "hci_send_cmd"] == [sym["hci_create_connection"]]
+    events.clear()
+    connect(ds5, 11, DS5, pairing=True)
+    print("DS5 -> DS4 -> DS5: reconnect, delayed discovery, late events and fresh pairing OK")
+
+
+
+assert call("_Z9load_ratev") == 1
+check_descriptors(DS4)
+check_descriptors(DS4, jack=True)
+check_descriptors(DS5, edge=True)
+check_descriptors(DS5)
+for pad in (DS4, DS5):
+    check_input_output(pad)
+for index in range(3):
+    for pad in (DS4, DS5):
+        check_display(pad, index)
+for pad in (DS4, DS5):
+    check_settings(pad)
+check_handoff()

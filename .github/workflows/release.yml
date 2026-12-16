@@ -1,0 +1,114 @@
+name: Release firmware
+run-name: Release DualBridge Pico ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Firmware version (e.g. 1.0.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Validate version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="${INPUT_VERSION#v}"
+          number='(0|[1-9][0-9]*)'
+          if [[ ! "$version" =~ ^$number\.$number\.$number$ ]]; then
+            echo "::error::Enter a version such as 1.0.0 or v1.0.0."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Install build tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 4 -o arm.tar.xz https://developer.arm.com/-/media/Files/downloads/gnu/14.2.rel1/binrel/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi.tar.xz
+          tools=https://github.com/raspberrypi/pico-sdk-tools/releases/download/v2.3.1-0
+          curl -fsSL --retry 4 -o pioasm.tar.gz "$tools/pico-sdk-tools-2.3.1-x86_64-lin.tar.gz"
+          curl -fsSL --retry 4 -o picotool.tar.gz "$tools/picotool-2.3.1-x86_64-lin.tar.gz"
+          sha256sum --check <<'HASHES'
+          62a63b981fe391a9cbad7ef51b17e49aeaa3e7b0d029b36ca1e9c3b2a9b78823  arm.tar.xz
+          39758f147a8e615f8c77586ce3c85a25c6728910a86612eea184fc86eb606992  pioasm.tar.gz
+          878a1a1e7d8336b8be60300c7218f366d9790c0d3a211b181d6d172e80b1248e  picotool.tar.gz
+          HASHES
+          tar -xf arm.tar.xz
+          tar -xf pioasm.tar.gz
+          tar -xf picotool.tar.gz
+          echo "$RUNNER_TEMP/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi/bin" >> "$GITHUB_PATH"
+          python -m pip install cmake==3.31.3 -r "$GITHUB_WORKSPACE/tests/requirements.txt"
+
+      - name: Fetch Pico SDK 2.3.1 and TinyUSB
+        run: |
+          git clone --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk.git pico-sdk
+          git -C pico-sdk submodule update --init --depth 1 lib/tinyusb lib/btstack lib/cyw43-driver lib/lwip
+          git -C pico-sdk/lib/tinyusb fetch --depth 1 origin 98741b55959564746998d0453c32d87064629d7c
+          git -C pico-sdk/lib/tinyusb checkout --detach FETCH_HEAD
+
+      - name: Build and check Pico 2 W firmware
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PICO_SDK_PATH: ${{ github.workspace }}/pico-sdk
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DDUALBRIDGE_VERSION="$VERSION" \
+            -Dpioasm_DIR="$RUNNER_TEMP/pioasm" -Dpicotool_DIR="$RUNNER_TEMP/picotool"
+          cmake --build build --parallel 4
+          python tests/smoke.py
+          test -s build/DualBridgePico.uf2
+          cp build/DualBridgePico.uf2 "DualBridgePico-v$VERSION.uf2"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: firmware
+          path: DualBridgePico-v${{ steps.version.outputs.version }}.uf2
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency: firmware-v${{ needs.build.outputs.version }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: firmware
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+        run: |
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            echo "::error::Tag $TAG already exists. Choose a new version."
+            exit 1
+          fi
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          gh release create "$TAG" "DualBridgePico-$TAG.uf2" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "DualBridge Pico $TAG" \
+            --notes "Firmware for Raspberry Pi Pico 2 W. [Setup]($repo/blob/$GITHUB_SHA/README.md#setup) · [Source code]($repo/tree/$GITHUB_SHA) · [License]($repo/blob/$GITHUB_SHA/LICENSE)"

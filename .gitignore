@@ -1,0 +1,13 @@
+/build*/
+/cmake-build-*/
+/.pico-sdk/
+/pico-sdk/
+/.vscode/
+/.idea/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.venv/
+compile_commands.json
+CMakeUserPresets.json
