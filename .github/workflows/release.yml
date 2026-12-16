@@ -62,9 +62,9 @@ jobs:
       - name: Fetch Pico SDK 2.3.1 and TinyUSB
         run: |
           git clone --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk.git pico-sdk
-          git -C pico-sdk submodule update --init --depth 1 lib/tinyusb lib/btstack lib/cyw43-driver lib/lwip
-          git -C pico-sdk/lib/tinyusb fetch --depth 1 origin 98741b55959564746998d0453c32d87064629d7c
-          git -C pico-sdk/lib/tinyusb checkout --detach FETCH_HEAD
+          git -C pico-sdk submodule update --init --depth 1 lib/btstack lib/cyw43-driver lib/lwip
+          git clone --depth 1 --revision=98741b55959564746998d0453c32d87064629d7c \
+            https://github.com/hathach/tinyusb.git pico-sdk/lib/tinyusb
 
       - name: Build and check Pico 2 W firmware
         env:
