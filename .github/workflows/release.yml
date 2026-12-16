@@ -57,7 +57,7 @@ jobs:
           tar -xf pioasm.tar.gz
           tar -xf picotool.tar.gz
           echo "$RUNNER_TEMP/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi/bin" >> "$GITHUB_PATH"
-          python -m pip install cmake==3.31.3 -r "$GITHUB_WORKSPACE/tests/requirements.txt"
+          python -m pip install cmake==3.31.4 -r "$GITHUB_WORKSPACE/tests/requirements.txt"
 
       - name: Fetch Pico SDK 2.3.1 and TinyUSB
         run: |
