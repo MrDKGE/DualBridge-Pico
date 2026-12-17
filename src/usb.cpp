@@ -35,7 +35,8 @@ void usb_reconnect() {
 
 extern "C" void tud_suspend_cb(bool) {
     const auto now = time_us_64();
-    if (now >= grace_until_us) disconnect_at_us = now + 3'000'000;
+    // A suspend during PC startup must not disconnect a controller that joins later.
+    disconnect_at_us = now >= grace_until_us && bt_is_connected() ? now + 3'000'000 : 0;
 }
 
 extern "C" void tud_resume_cb() {

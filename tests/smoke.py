@@ -278,7 +278,7 @@ def check_handoff():
     mock("time_us_64", timer)
     for name in ("gap_disconnect", "gap_connectable_control", "gap_discoverable_control",
                  "gap_inquiry_start", "gap_inquiry_stop", "gap_request_security_level",
-                 "hci_send_cmd", "tud_disconnect", "l2cap_create_channel"):
+                 "hci_send_cmd", "tud_disconnect", "l2cap_create_channel", "sdp_client_query_uuid16"):
         observe(name)
     for name in ("tud_suspended", "cyw43_arch_gpio_put", "queue_try_remove",
                  "l2cap_send", "l2cap_get_remote_mtu_for_local_cid", "hci_usable_acl_packet_types"):
@@ -389,6 +389,87 @@ def check_handoff():
     events.clear()
     connect(ds5, 11, DS5, pairing=True)
     print("DS5 -> DS4 -> DS5: reconnect, delayed discovery, late events and fresh pairing OK")
+
+    def check_suspend(handle):
+        nonlocal now
+        task = "_Z16usb_suspend_taskv"
+        # A transient suspend must be cancelled by resume.
+        call("tud_suspend_cb", 0)
+        now += 2_999_999
+        call(task)
+        call("tud_resume_cb")
+        now += 1
+        call(task)
+        assert not events, events
+        # A sustained suspend should request exactly one disconnect at 3 s.
+        call("tud_suspend_cb", 0)
+        now += 2_999_999
+        call(task)
+        assert not events, events
+        now += 1
+        call(task)
+        call(task)
+        assert events == [("gap_disconnect", handle)], events
+        event(hci, 0x05, struct.pack("<BHB", 0, handle, 0x16))
+        events.clear()
+        # Suspend with no pad, then connect one before the old timeout.
+        call("tud_suspend_cb", 0)
+
+    for handle, addr, pad in ((11, ds4, DS4), (12, ds5, DS5)):
+        check_suspend(handle)
+        event(hci, 0x04, addr + request)
+        connect(addr, handle + 1, pad)
+        now += 3_000_000
+        call("_Z16usb_suspend_taskv")
+        assert not events, events
+        call("tud_resume_cb")
+    print("DS4 and DS5: startup suspend, resume and 3-second disconnect OK")
+
+    sdp = next(k for k in sym if "sdp_device_id_packet_handler" in k and k.startswith("_ZL"))
+
+    def inquiry(addr, name, cod):
+        # GAP inquiry result includes a 24-bit class and a length-prefixed EIR name.
+        event(hci, 0xdc, addr + b"\0" + cod.to_bytes(3, "little") + bytes(14) + bytes([len(name)]) + name)
+
+    switch(13)
+    other = bytes(range(13, 19))
+    for addr, name, cod, vendor, product, accept in (
+        (other, b"Other", 0x2508, 0x1234, 0x0DF2, False),
+        (ds4, b"Wireless Controller", 0x0500, 0x054C, 0x05C4, True),
+        (ds4, b"", 0x2508, 0x054C, 0x09CC, True),
+        (ds5, b"Slot 1", 0x2508, 0x054C, 0x0CE6, True),
+        (other, b"Other", 0x2508, 0x054C, 0xFFFF, False),
+        (ds5, b"Slot 2", 0x2508, 0x054C, 0x0DF2, True),
+    ):
+        call(click)
+        events.clear()
+        inquiry(addr, b"Keyboard", 0x0540)
+        inquiry(addr, b"", 0x0500)
+        assert not events, events
+        inquiry(addr, name, cod)
+        assert any(key == "gap_inquiry_stop" for key, _ in events)
+        event(hci, 0xdd, b"\0")
+        event(hci, 0x03, struct.pack("<BH", 0, 14) + addr + b"\x01\0")
+        assert ("sdp_client_query_uuid16", sym[sdp]) in events
+        assert not any(key == "gap_request_security_level" for key, _ in events)
+        events.clear()
+        for attribute, value in ((0x0201, vendor), (0x0202, product), (0x0205, 2)):
+            for offset, part in enumerate(struct.pack(">BH", 0x09, value)):
+                event(sdp, 0x94, struct.pack("<HHHHB", 0, attribute, 3, offset, part))
+        event(sdp, 0x91, b"\0")
+        expected = "gap_request_security_level" if accept else "gap_disconnect"
+        assert events == [(expected, 14)], (name, events)
+        event(hci, 0x05, struct.pack("<BHB", 0, 14, 0x16))
+        events.clear()
+        if not accept:
+            now += 4_999_999
+            call(poll)
+            assert not events, events
+            now += 1
+            call(poll)
+            inquiry(addr, name, cod)
+            assert events == [("gap_inquiry_start", 30)], events
+    print("SDP: DS4 v1/v2, DualSense and Edge accepted, unrelated devices rejected")
 
 
 

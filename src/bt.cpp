@@ -51,6 +51,8 @@ static bd_addr_t current_device_addr;
 enum class LinkStart : uint8_t { idle, candidate, pairing, incoming };
 static LinkStart link_start = LinkStart::idle;
 static bool candidate_requires_sdp = false;
+// Skip the last rejected gamepad for one scan so it cannot monopolize discovery.
+static bool skip_rejected_candidate = false;
 static struct {
     uint16_t vendor_id;
     uint16_t product_id;
@@ -435,6 +437,7 @@ static void sdp_device_id_packet_handler(uint8_t packet_type, uint16_t channel, 
                 sdp_device_id.vendor_id_source == DEVICE_ID_VENDOR_ID_SOURCE_USB &&
                 sdp_device_id.vendor_id == 0x054c &&
                 (sdp_device_id.product_id == 0x0ce6 ||
+                 sdp_device_id.product_id == 0x0df2 ||
                  sdp_device_id.product_id == 0x05c4 ||
                  sdp_device_id.product_id == 0x09cc);
             printf("[SDP] Device ID result status=0x%02X vendor=0x%04X product=0x%04X source=0x%04X\n",
@@ -446,7 +449,10 @@ static void sdp_device_id_packet_handler(uint8_t packet_type, uint16_t channel, 
                 gap_request_security_level(acl_handle, LEVEL_2);
             } else {
                 printf("[SDP] Device ID did not match a supported Sony controller, disconnect\n");
-                bt_disconnect();
+                if (bt_disconnect()) {
+                    skip_rejected_candidate = true;
+                    scan_after_disconnect = true;
+                }
             }
             break;
         }
@@ -484,25 +490,16 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             break;
         }
         // BTstack's GAP layer parses the Extended Inquiry Response (EIR) of
-        // every inquiry response and republishes it as GAP_EVENT_INQUIRY_RESULT
-        // with the advertised device name attached (BTstack also still forwards
-        // the raw HCI event, but only this event carries the name). Only a
-        // DualSense names are accepted directly. Generic controller names
-        // require a peripheral CoD and are verified through the SDP Device ID.
+        // every inquiry response and republishes it as GAP_EVENT_INQUIRY_RESULT.
         case GAP_EVENT_INQUIRY_RESULT: {
             if (!bt_inquiring || link_busy()) break;
 
             bd_addr_t addr;
             gap_event_inquiry_result_get_bd_addr(packet, addr);
+            if (skip_rejected_candidate && bd_addr_cmp(addr, current_device_addr) == 0) break;
             const uint8_t name_len = gap_event_inquiry_result_get_name_len(packet);
             const uint8_t *name = gap_event_inquiry_result_get_name(packet);
             const uint32_t cod = gap_event_inquiry_result_get_class_of_device(packet);
-
-            // An unnamed gamepad still needs a matching Sony SDP Device ID.
-            if (name_len == 0 && (cod & 0x1ffc) != 0x0508) {
-                printf("[HCI] Inquiry result %s: no name in EIR, skip\n", bd_addr_to_str(addr));
-                break;
-            }
 
             printf("[HCI] Inquiry result %s name=\"%.*s\"\n",
                    bd_addr_to_str(addr), (int) name_len, reinterpret_cast<const char *>(name));
@@ -511,15 +508,16 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             // re-pair them in PS+Share mode (dongle-initiated path). PS-only
             // (controller-initiated) is blocked at CONNECTION_REQUEST.
             const bool is_dualsense_name = inquiry_name_is_dualsense(name, name_len);
-            const bool is_generic_controller =
-                (name_len == 0 || inquiry_name_is_wireless_controller(name, name_len)) && class_of_device_is_peripheral(cod);
-            if (!is_dualsense_name && !is_generic_controller) {
-                break;
-            }
+            // Multi-slot pairing can advertise a different name or no name.
+            // Require a Sony SDP Device ID for every candidate outside the DualSense prefix.
+            const bool is_gamepad = (cod & 0x1ffc) == 0x0508;
+            const bool is_wireless_controller =
+                inquiry_name_is_wireless_controller(name, name_len) && class_of_device_is_peripheral(cod);
+            if (!is_dualsense_name && !is_gamepad && !is_wireless_controller) break;
 
-            candidate_requires_sdp = is_generic_controller;
+            candidate_requires_sdp = !is_dualsense_name;
             printf("[HCI] %s candidate found: %s cod=0x%06x\n",
-                   is_generic_controller ? "Wireless Controller" : "DualSense",
+                   candidate_requires_sdp ? "SDP" : "DualSense",
                    bd_addr_to_str(addr), (unsigned int) cod);
             bd_addr_copy(current_device_addr, addr);
             link_start = LinkStart::candidate;
@@ -530,6 +528,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
         // follows the GAP event and must never turn scans back on mid-game.
         case GAP_EVENT_INQUIRY_COMPLETE: {
             bt_inquiring = false;
+            skip_rejected_candidate = false;
             if (link_start != LinkStart::candidate) break;
             link_start = LinkStart::pairing;
             if (hci_send_cmd(&hci_create_connection, current_device_addr,
@@ -579,7 +578,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                     if (status != ERROR_CODE_SUCCESS) {
                         printf("[SDP] Query could not start status=0x%02X, disconnect\n", status);
                         candidate_requires_sdp = false;
-                        bt_disconnect();
+                        if (bt_disconnect()) scan_after_disconnect = true;
                     }
                 } else {
                     printf("[HCI] Request authentication on handle=0x%04X\n", handle);
@@ -648,6 +647,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             hci_event_connection_request_get_bd_addr(packet, addr);
             const auto type = static_cast<hci_link_type_t>(hci_event_connection_request_get_link_type(packet));
             if (!accept_incoming(addr, type)) break;
+            skip_rejected_candidate = false;
             link_start = LinkStart::incoming;
             candidate_requires_sdp = false;
             bd_addr_copy(current_device_addr, addr);

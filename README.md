@@ -1,8 +1,10 @@
 # DualBridge Pico
 
-Use a **DualShock 4 (DS4)** or **DualSense (DS5)** wirelessly on your PC. A Raspberry Pi Pico 2 W connects to the controller over Bluetooth. Your PC sees a wired USB gamepad with touchpad, gyro and rumble.
+Use a **DualShock 4 (DS4)**, **DualSense (DS5)** or **DualSense Edge** wirelessly on your PC. A Raspberry Pi Pico 2 W connects to the controller over Bluetooth. Your PC sees a wired USB gamepad with touchpad, gyro and rumble.
 
-I combined [snipem/DS4Dongle](https://github.com/snipem/DS4Dongle) and [awalol/DS5Dongle](https://github.com/awalol/DS5Dongle) to switch controllers without reflashing. I removed the web interface and kept just one setting, the USB polling rate.
+DualBridge Pico is my personal take on [snipem/DS4Dongle](https://github.com/snipem/DS4Dongle) and [awalol/DS5Dongle](https://github.com/awalol/DS5Dongle). I combined them so I could switch controllers without reflashing, removed the web interface and kept just one setting, the USB polling rate.
+
+I bring in fixes and improvements from both projects when they apply to the features I kept. All credit for that work goes to the original authors and contributors. If you find DualBridge useful, please support both original projects.
 
 ## Setup
 
@@ -15,6 +17,14 @@ I combined [snipem/DS4Dongle](https://github.com/snipem/DS4Dongle) and [awalol/D
 | --- | --- | --- |
 | DualShock 4 (v1 or v2) | **Share + PS** | `054C:09CC` |
 | DualSense | **Create + PS** | `054C:0CE6` |
+| DualSense Edge | **Create + PS** | `054C:0DF2` |
+
+### Multi-slot pairing
+
+On [DualSense](https://www.playstation.com/en-us/support/hardware/pair-dualsense-controller-bluetooth/) and [DualSense Edge](https://www.playstation.com/en-us/support/hardware/pair-edge-controller/) controllers with multi-slot support, you can choose which slot stores the Pico pairing. Use **△** for slot 1, **○** for slot 2, **×** for slot 3 or **□** for slot 4.
+
+- **Pair to a slot** during step 3 by holding the slot button, then holding **PS** with it for over five seconds until the lights blink.
+- **Switch back to the Pico** by holding the same slot button and **PS** for about three seconds. Release both when the lights blink.
 
 ## BOOTSEL controls
 
@@ -28,7 +38,7 @@ I combined [snipem/DS4Dongle](https://github.com/snipem/DS4Dongle) and [awalol/D
 
 ## USB polling rate
 
-Both controllers share the rate saved on the Pico. The lightbar shows the rate for five seconds on connection and whenever you check or change it.
+All controllers share the rate saved on the Pico. The lightbar shows the rate for five seconds on connection and whenever you check or change it.
 
 | 🟢 Green | 🔵 Blue | 🔴 Red |
 | --- | --- | --- |
