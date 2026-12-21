@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "dual.h"
 //
 // Created by awalol on 2026/3/4.
@@ -13,7 +14,7 @@
 #include "hardware/watchdog.h"
 
 // Ignore transient USB suspends during enumeration. A genuine host
-// suspend disconnects the controller after three seconds to save its battery.
+// suspend disconnects the controller after seven seconds to save its battery.
 bool usb_reconfiguring = false;
 static uint64_t grace_until_us;
 static uint64_t disconnect_at_us;
@@ -36,7 +37,7 @@ void usb_reconnect() {
 extern "C" void tud_suspend_cb(bool) {
     const auto now = time_us_64();
     // A suspend during PC startup must not disconnect a controller that joins later.
-    disconnect_at_us = now >= grace_until_us && bt_is_connected() ? now + 3'000'000 : 0;
+    disconnect_at_us = now >= grace_until_us && bt_is_connected() ? now + 7'000'000 : 0;
 }
 
 extern "C" void tud_resume_cb() {
@@ -98,11 +99,14 @@ static bool audio10_set_req_entity(tusb_control_request_t const *p_request, uint
 
             case AUDIO10_FU_CTRL_VOLUME:
                 switch (p_request->bRequest) {
-                    case AUDIO10_CS_REQ_SET_CUR:
-                        // Only 1st form is supported
+                    case AUDIO10_CS_REQ_SET_CUR: {
                         TU_VERIFY(p_request->wLength == 2);
 
-                        volume[index] = static_cast<float>(*reinterpret_cast<int16_t const *>(pBuff)) / 256;
+                        // Keep GET_CUR and the controller report within the advertised dB limits.
+                        const float db = *reinterpret_cast<int16_t const *>(pBuff) / 256.0f;
+                        volume[index] = entityID == UAC1_ENTITY_SPK_FEATURE_UNIT
+                            ? std::clamp(db, -100.0f, 0.0f)
+                            : std::clamp(db, 0.0f, 48.0f);
                         if (entityID == UAC1_ENTITY_SPK_FEATURE_UNIT) {
                             SetStateData state = {
                                 .AllowHeadphoneVolume = 1,
@@ -122,6 +126,7 @@ static bool audio10_set_req_entity(tusb_control_request_t const *p_request, uint
 
                         TU_LOG2("    Set Volume: %d dB of entity: %u\r\n", volume[index], entityID);
                         return true;
+                    }
 
                     default:
                         return false; // not supported

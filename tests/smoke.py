@@ -193,6 +193,28 @@ def check_input_output(model):
     print(f"Model {model}: input and both rumble output paths OK")
 
 
+def check_volume():
+    select(DS5, 1)
+    # UAC1 SET_CUR, volume control, master channel. Values use 1/256 dB.
+    for entity, cases in (
+        (2, [(-128, -100), (-100, -100), (-12.5, -12.5), (0, 0), (12, 0)]),
+        (5, [(-10, 0), (0, 0), (24, 24), (48, 48), (100, 48)]),
+    ):
+        for requested, expected in cases:
+            cpu.mem_write(BUF, struct.pack("<BBHHHh", 0x21, 1, 0x0200, entity << 8, 2, int(requested * 256)))
+            sent.clear()
+            assert call("tud_audio_set_req_entity_cb", 0, BUF, BUF + 8)
+            speaker, mic = struct.unpack("<ff", cpu.mem_read(sym["volume"], 8))
+            stored = speaker if entity == 2 else mic
+            assert stored == expected, (entity, requested, stored)
+            assert len(sent) == 1 and sent[0][0] == 0x32
+            if entity == 2:
+                assert sent[0][8:10] == bytes([int(100 + expected)] * 2)
+            else:
+                assert sent[0][10] == expected
+    print("DualSense: speaker, headphone and microphone volume limits OK")
+
+
 def check_display(model, mode):
     select(0, mode)
     sent.clear()
@@ -395,15 +417,15 @@ def check_handoff():
         task = "_Z16usb_suspend_taskv"
         # A transient suspend must be cancelled by resume.
         call("tud_suspend_cb", 0)
-        now += 2_999_999
+        now += 6_999_999
         call(task)
         call("tud_resume_cb")
         now += 1
         call(task)
         assert not events, events
-        # A sustained suspend should request exactly one disconnect at 3 s.
+        # A sustained suspend should request exactly one disconnect at 7 s.
         call("tud_suspend_cb", 0)
-        now += 2_999_999
+        now += 6_999_999
         call(task)
         assert not events, events
         now += 1
@@ -419,11 +441,11 @@ def check_handoff():
         check_suspend(handle)
         event(hci, 0x04, addr + request)
         connect(addr, handle + 1, pad)
-        now += 3_000_000
+        now += 7_000_000
         call("_Z16usb_suspend_taskv")
         assert not events, events
         call("tud_resume_cb")
-    print("DS4 and DS5: startup suspend, resume and 3-second disconnect OK")
+    print("DS4 and DS5: startup suspend, resume and 7-second disconnect OK")
 
     sdp = next(k for k in sym if "sdp_device_id_packet_handler" in k and k.startswith("_ZL"))
 
@@ -480,6 +502,7 @@ check_descriptors(DS5, edge=True)
 check_descriptors(DS5)
 for pad in (DS4, DS5):
     check_input_output(pad)
+check_volume()
 for index in range(3):
     for pad in (DS4, DS5):
         check_display(pad, index)
