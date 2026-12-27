@@ -175,7 +175,7 @@ def check_descriptors(model, jack=False, edge=False):
 
 
 def check_input_output(model):
-    select(model, 1)
+    assert cpu.mem_read(sym["model"], 1) == bytes([model])
     payload = bytes(range(20)) + bytes(43)
     if model == DS4:
         header, target, rid, out_id, size = b"\xa1\x11\xc0\0", "_ZL4pad4", 5, 0x11, 31
@@ -330,7 +330,7 @@ def check_handoff():
         assert not any(name == "gap_inquiry_start" for name, _ in events)
         events.clear()
 
-    def connect(addr, handle, pad, pairing=False):
+    def connect(addr, handle, pad, pairing=False, early_input=False):
         event(hci, 0x03, struct.pack("<BH", 0, handle) + addr + b"\x01\x00")
         assert ("gap_request_security_level", handle) in events
         call(click)  # second tap while the HID channels are still opening
@@ -345,10 +345,45 @@ def check_handoff():
         if pad == DS4:
             packet(2, b"\xa1\x11\xc0\0" + bytes(range(63)) + bytes(12))
         else:
+            if early_input:
+                # The DualSense can start streaming before feature 0x20 arrives.
+                packet(2, b"\xa1\x31\x01" + bytes(7) + b"\x28" + bytes(68))
             packet(1, b"\xa3\x20" + bytes(63))
         assert cpu.mem_read(sym["model"], 1) == bytes([pad])
         assert ("gap_connectable_control", 0) in events
         events.clear()
+
+    def stale_input(pad):
+        nonlocal now
+        header = b"\xa1\x11\xc0\0" if pad == DS4 else b"\xa1\x31\x01"
+        target = sym["_ZL4pad4" if pad == DS4 else "interrupt_in_data"]
+        held = bytearray([0x47] * 63)
+        held[9] = 0xf7  # Edge paddles and function buttons
+        held[32] = 1
+        held[53] = 0
+        cpu.mem_write(BUF, header + bytes(held))
+        call(ON_INPUT, 0, BUF, len(header) + 63)
+        now += 499_999
+        call(poll)
+        assert cpu.mem_read(target, 63) == held
+        call(ON_INPUT, 0, BUF, len(header) + 62)  # short packet cannot extend the timer
+        now += 1
+        call(poll)
+        neutral = cpu.mem_read(target, 63)
+        assert neutral[:4] == b"\x80" * 4
+        if pad == DS4:
+            assert neutral[4:9] == bytes([8, 0, 0x44, 0, 0])
+            assert neutral[12:18] == bytes(6) and neutral[29] == held[29]
+            assert neutral[34] & neutral[38] & 0x80
+        else:
+            assert neutral[4:10] == bytes([0, 0, held[6], 8, 0, 0])
+            assert neutral[15:21] == bytes(6) and neutral[52] == held[52]
+            assert neutral[32] & neutral[36] & 0x80
+        now += 31_000_000
+        call(poll)
+        assert not events and cpu.mem_read(target, 63) == neutral
+        call(ON_INPUT, 0, BUF, len(header) + 63)
+        assert cpu.mem_read(target, 63) == held
 
     switch(7)
     now += 1_000_000
@@ -369,6 +404,7 @@ def check_handoff():
     event(hci, 0x05, struct.pack("<BHB", 0, 7, 0x16))  # stale disconnect
     assert not events, events
     check_input_output(DS4)
+    stale_input(DS4)
 
     switch(8)
     # A failed connection should leave the fallback scan scheduled.
@@ -384,8 +420,16 @@ def check_handoff():
     event(hci, 0x0f, b"\0\x01\x01\x04")
     assert any(name == "gap_inquiry_stop" for name, _ in events)
     event(hci, 0xdd, b"\0")
-    connect(ds5, 9, DS5)
+    connect(ds5, 9, DS5, early_input=True)
+    now += 499_999
+    call(poll)
+    assert cpu.mem_read(sym["interrupt_in_data"] + 7, 1) == b"\x28"
+    now += 1
+    call(poll)
+    assert cpu.mem_read(sym["interrupt_in_data"] + 7, 1) == b"\x08"
     check_input_output(DS5)
+    stale_input(DS5)
+    print("DS4 and DS5: stale inputs released at 500 ms and live input restored")
 
     # A paired DS4 can also reconnect while the radio is already scanning.
     switch(9)
@@ -495,13 +539,12 @@ def check_handoff():
 
 
 
+
 assert call("_Z9load_ratev") == 1
 check_descriptors(DS4)
 check_descriptors(DS4, jack=True)
 check_descriptors(DS5, edge=True)
 check_descriptors(DS5)
-for pad in (DS4, DS5):
-    check_input_output(pad)
 check_volume()
 for index in range(3):
     for pad in (DS4, DS5):

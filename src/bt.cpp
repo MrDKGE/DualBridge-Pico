@@ -62,6 +62,7 @@ static struct {
 bool bt_inquiring = false;
 static bool scan_after_disconnect = false;
 static uint64_t scan_due_us = 0;
+static uint64_t input_deadline_us = 0;
 static absolute_time_t probe_due;
 static unsigned probe_attempt;
 
@@ -666,6 +667,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             link_start = LinkStart::idle;
             candidate_requires_sdp = false;
             acl_handle = HCI_CON_HANDLE_INVALID;
+            input_deadline_us = 0;
             hid_control_cid = 0;
             hid_interrupt_cid = 0;
             if (is4()) ds4::set_mic_active(false);
@@ -1011,8 +1013,17 @@ void init_feature() {
     get_feature_data(0x05);
 }
 
+void bt_note_input() {
+    input_deadline_us = time_us_64() + 500'000;
+}
+
 void probe_task() {
-    if (scan_due_us && time_us_64() >= scan_due_us) start_discovery();
+    const auto now = time_us_64();
+    if (scan_due_us && now >= scan_due_us) start_discovery();
+    if (input_deadline_us && now >= input_deadline_us) {
+        input_deadline_us = 0;
+        release_inputs();
+    }
     if (!hid_interrupt_cid || !hid_control_cid || model != Model::probing || !time_reached(probe_due)) return;
     if (++probe_attempt > 3) {
         probe_due = make_timeout_time_ms(1000);

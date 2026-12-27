@@ -23,6 +23,7 @@ int bt_init();
 void bt_register_data_callback(bt_data_callback_t callback);
 bool bt_disconnect();
 bool bt_is_connected();
+void bt_note_input();
 bool bt_write(const uint8_t *data, uint16_t len);
 std::vector<uint8_t> get_feature_data(uint8_t reportId);
 

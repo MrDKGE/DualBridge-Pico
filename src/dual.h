@@ -9,6 +9,7 @@ inline std::atomic<Model> model{Model::probing};
 inline bool is4() { return model == Model::ds4; }
 
 void probe_task();
+void release_inputs();
 inline bool is_dse = false;
 
 namespace ds4 {

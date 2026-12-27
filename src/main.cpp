@@ -35,6 +35,34 @@ USBGetStateData interrupt_in_data{
 static uint8_t pad4[63];
 static_assert(sizeof(interrupt_in_data) == sizeof(pad4));
 
+// Keep timestamps, accelerometer and battery/headset status intact.
+void release_inputs() {
+    if (is4()) {
+        std::fill_n(pad4, 4, 0x80);
+        pad4[4] = 8; // neutral hat, no face buttons
+        pad4[5] = pad4[7] = pad4[8] = 0;
+        pad4[6] &= 0xfc; // preserve the rolling counter
+        std::fill_n(pad4 + 12, 6, 0); // gyro
+        // Send one touch frame with both contacts lifted.
+        pad4[32] = 1;
+        ++pad4[33];
+        pad4[34] |= 0x80;
+        pad4[38] |= 0x80;
+        return;
+    }
+    auto &r = interrupt_in_data;
+    r.LeftStickX = r.LeftStickY = r.RightStickX = r.RightStickY = 128;
+    r.TriggerLeft = r.TriggerRight = 0;
+    r.DPad = None;
+    r.ButtonSquare = r.ButtonCross = r.ButtonCircle = r.ButtonTriangle = 0;
+    r.ButtonL1 = r.ButtonR1 = r.ButtonL2 = r.ButtonR2 = 0;
+    r.ButtonCreate = r.ButtonOptions = r.ButtonL3 = r.ButtonR3 = 0;
+    r.ButtonHome = r.ButtonPad = r.ButtonMute = 0;
+    r.ButtonLeftFunction = r.ButtonRightFunction = r.ButtonLeftPaddle = r.ButtonRightPaddle = 0;
+    r.AngularVelocityX = r.AngularVelocityY = r.AngularVelocityZ = 0;
+    r.Touch.Finger[0].NotTouching = r.Touch.Finger[1].NotTouching = 1;
+}
+
 void __not_in_flash_func(interrupt_loop)() {
     if (usb_reconfiguring || !tud_hid_ready()) return;
     // TinyUSB copies the current report into the HID endpoint buffer.
@@ -54,9 +82,10 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
         }
         ds4::set_headset(data[33] & 0x20);
         memcpy(pad4, data + 4, sizeof(pad4));
+        bt_note_input();
         return;
     }
-    if (channel == INTERRUPT && len > 2 && data[1] == 0x31) {
+    if (channel == INTERRUPT && len > 2 && (data[0] == 0xa1 || data == state_init_data) && data[1] == 0x31) {
         // Mic audio: controller signals mic payload via bit1 of data[2];
         // the opus-encoded mic frame starts at data+4.
         if ((data[2] >> 1) & 1) {
@@ -81,6 +110,7 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
             update_state(state);
         }
         memcpy(&interrupt_in_data, data + 3, sizeof(interrupt_in_data));
+        if (data != state_init_data) bt_note_input();
         battery_led_note_report();
     }
 }
@@ -252,9 +282,9 @@ int main() {
         cyw43_arch_poll();
         tud_task();
         usb_suspend_task();
+        probe_task();
         switch (model) {
             case Model::probing:
-                probe_task();
                 break;
             case Model::ds4:
                 ds4::jack_task();
