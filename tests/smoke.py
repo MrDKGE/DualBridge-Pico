@@ -189,10 +189,13 @@ def allocate(size, unused):
 
 
 button_pressed = False
+button_read_ok = True
 
 
 def flash_execute(callback, page):
     if callback == sym["_ZL14button_read_cbPv"]:
+        if not button_read_ok:
+            return 1
         cpu.mem_write(page, bytes([button_pressed]))
         return 0
     # Keep the firmware's actual serialization, readback and CRC validation.
@@ -383,7 +386,8 @@ def check_settings(model):
 
 
 def check_handoff():
-    # Feed Bluetooth events to the compiled handlers and drive BOOTSEL at 10 Hz.
+    global button_read_ok
+    # Feed Bluetooth events and BOOTSEL levels to the compiled handlers.
     hci = next(k for k in sym if k.startswith("_ZL") and "hci_packet_handler" in k)
     events = []
     now = 100
@@ -430,20 +434,73 @@ def check_handoff():
     select(DS5, 1)
     cpu.mem_write(sym["_ZL10acl_handle"], struct.pack("<H", 7))
 
-    def button(pressed, samples=1):
+    def button(pressed, ms=100):
         global button_pressed
         nonlocal now
         button_pressed = pressed
-        for _ in range(samples):
-            now += 100_000
+        assert ms % 5 == 0
+        for _ in range(0, ms, 5):
+            now += 5_000
             call("_Z12button_checkv")
+
+    # Cover one full cycle of the 25 ms idle and 10 ms active polls.
+    for pad in (DS5, DS4):
+        for phase in range(0, 50, 5):
+            select(pad, 1)
+            button(False, 175 + phase)
+            button(True, 40)
+            button(False, 40)
+            button(True, 40)
+            button(False, 705 - phase)
+            assert not events, (pad, phase, events)
+            assert call("_Z16rate_interval_msv") == 1, (pad, phase)
+    print("BOOTSEL: fast double taps cycle the rate without disconnecting either pad")
+
+    # Ignore a 5 ms bounce and accept a deliberate 200 ms gap.
+    for gap in (5, 200):
+        select(DS5, 1)
+        button(True, 80)
+        button(False, gap)
+        button(True, 120)
+        if gap == 5:
+            button(False, 60)
+            button(True, 60)
+        button(False, 600)
+        assert not events and call("_Z16rate_interval_msv") == 1
+    select(DS5, 1)
+
+    # Hold actions must fire once. Mock the destructive action and the
+    # display, and verify that the display clock still ticks at 10 Hz.
+    actions, ticks = [], []
+    hooks = [
+        mock("_Z9rate_showv", lambda a, b: actions.append("display") or 0),
+        mock("_Z22bt_bootsel_hold_actionv", lambda a, b: actions.append("clear") or 0),
+        mock("_Z9rate_tickv", lambda a, b: ticks.append(now) or 0),
+    ]
+    button(True, 300)
+    button_read_ok = False
+    button(True, 50)  # failed reads must not split a hold into two clicks
+    button_read_ok = True
+    button(True, 650)
+    assert actions == ["display"] and len(ticks) == 10
+    button(False, 600)
+    cpu.mem_write(sym["_ZL17hid_interrupt_cid"], bytes(2))
+    button(True, 7995)
+    assert actions == ["display"]
+    button(True, 200)
+    button(False, 600)
+    assert actions == ["display", "clear"] and not events
+    cpu.mem_write(sym["_ZL17hid_interrupt_cid"], struct.pack("<H", 2))
+    for hook in hooks:
+        cpu.hook_del(hook)
+    print("BOOTSEL: debounce, deliberate double taps, hold thresholds and display cadence OK")
 
     def switch(handle):
         pad = cpu.mem_read(sym["model"], 1)[0]
         for name in audio_queues[pad]:
             cpu.mem_write(sym[name] + 8, struct.pack("<HH", 2, 0))
         button(True)
-        button(False, 6)
+        button(False, 600)
         assert events[-1] == ("gap_disconnect", handle)
         event(hci, 0x05, struct.pack("<BHB", 0, handle, 0x16))  # disconnect complete
         sem = sym["_ZL10codec_work"]
@@ -525,7 +582,7 @@ def check_handoff():
     button(True)
     button(False)
     connect(ds4, 8, DS4)
-    button(False, 5)
+    button(False, 500)
     assert not events, events
     now += 6_000_000
     call(poll)
@@ -767,6 +824,23 @@ def check_handoff():
     call(poll)
     assert events == [("gap_inquiry_start", 30)], events
     print("Bluetooth: failed reconnect after interrupted pairing resumes discovery OK")
+
+    # Stop at the non-returning ROM call instead of entering the bootloader.
+    def bootloader(machine, address, size, data):
+        actions.append("bootloader")
+        machine.reg_write(UC_ARM_REG_PC, STOP | 1)
+
+    rom = sym["rom_reset_usb_boot"] & ~1
+    cpu.hook_add(UC_HOOK_CODE, bootloader, begin=rom, end=rom)
+    actions.clear()
+    for _ in range(3):
+        button(True, 60)
+        button(False, 60)
+    button(False, 400)
+    assert not actions
+    button(False, 100)
+    assert actions == ["bootloader"]
+    print("BOOTSEL: triple tap enters the bootloader after the click window")
 
 
 

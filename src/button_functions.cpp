@@ -13,19 +13,23 @@
 #include "hardware/regs/sio.h"
 #endif
 
-// Gesture thresholds, in samples at the 100 ms (10 Hz) poll cadence.
-static constexpr int CHECK_SAMPLES = 7;
-static constexpr int CLEAR_SAMPLES = 80;
+// Each read parks the audio core. Poll faster only during a click sequence
+// or while confirming a change in the physical button level.
+static constexpr uint32_t IDLE_POLL_MS = 25;
+static constexpr uint32_t ACTIVE_POLL_MS = 10;
+static constexpr uint32_t CLICK_WINDOW_MS = 500;
+static constexpr uint32_t CHECK_MS = 700;
+static constexpr uint32_t CLEAR_MS = 8000;
 static bool clear_allowed;
 static bool connected_on_press;
-static constexpr int CLICK_WINDOW_SAMPLES = 5;  // ~500 ms allowed between clicks
 
 enum class Gesture { idle, pressing, held, waiting };
 static Gesture gesture = Gesture::idle;
-static int button_press_samples = 0;
-static int button_wait_samples = 0;
+static bool edge_pending = false;
+static uint32_t gesture_since_ms = 0;
 static int button_click_count = 0;
 static uint32_t button_last_check_ms = 0;
+static uint32_t last_service_ms = 0;
 
 // Read BOOTSEL by briefly floating the QSPI CSn line. Must run with both cores
 // in a known-safe state - if core 1 does an XIP read while CSn is floating it
@@ -55,16 +59,6 @@ static void __no_inline_not_in_flash_func(button_read_cb)(void *param) {
                     IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
 }
 
-static bool button_read_bootsel() {
-    bool pressed = false;
-    // 100 ms timeout for the safe-state coordination; the poll is gated on the
-    // 10 Hz cadence and the safe-execute parks core1, so this never runs during
-    // active audio reads anyway.
-    int rc = flash_safe_execute(button_read_cb, &pressed, 100);
-    if (rc != PICO_OK) return false;
-    return pressed;
-}
-
 // Act on a completed click sequence once the inter-click window closes.
 static void button_dispatch(int clicks) {
     if (clicks <= 1) {
@@ -79,48 +73,66 @@ static void button_dispatch(int clicks) {
     }
 }
 
-// Poll BOOTSEL at 10 Hz and dispatch single / double / triple click + hold:
+// Dispatch single / double / triple click + hold:
 //   - hold while connected shows the rate. Only a disconnected long hold clears bonds.
 //   - 1 click  -> pair / switch        2 clicks -> polling rate        3 clicks -> BOOTSEL
 // Clicks are counted across the inter-click window; the action fires when it closes.
-// Also services the deferred blacklist persist on the same cadence.
 void button_check() {
-    // No connection gate: safe to poll during audio because button_read_bootsel()
-    // uses flash_safe_execute(), which parks core1 (the audio core) for the QSPI
-    // CSn float -- see flash_safe_execute_core_init() and PICO_FLASH_ASSUME_CORE1_SAFE=0.
-    uint32_t now = to_ms_since_boot(get_absolute_time());
-    if (now - button_last_check_ms < 100) return;
+    const uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (now - last_service_ms >= 100) {
+        last_service_ms = now;
+        rate_tick();
+        bt_blacklist_persist_if_dirty();
+    }
+
+    const bool active = edge_pending || gesture == Gesture::pressing || gesture == Gesture::waiting;
+    if (now - button_last_check_ms < (active ? ACTIVE_POLL_MS : IDLE_POLL_MS)) return;
     button_last_check_ms = now;
 
-    rate_tick();
-    bt_blacklist_persist_if_dirty();
+    bool pressed = false;
+    // A failed safe read is not a release. Require two matching samples
+    // before counting either edge, so switch bounce cannot add a click.
+    if (flash_safe_execute(button_read_cb, &pressed, 100) != PICO_OK) return;
+    const bool was_pressed = gesture == Gesture::pressing || gesture == Gesture::held;
+    if (pressed != was_pressed && !edge_pending) {
+        edge_pending = true;
+        if (pressed) {
+            clear_allowed = !bt_is_connected();
+            if (gesture == Gesture::idle) connected_on_press = !clear_allowed;
+        }
+        return;
+    }
+    edge_pending = false;
 
-    bool pressed = button_read_bootsel();
-
+    const uint32_t elapsed = now - gesture_since_ms;
     switch (gesture) {
-        case Gesture::idle: // IDLE - wait for the first press
+        case Gesture::idle:
+        case Gesture::waiting:
             if (pressed) {
                 gesture = Gesture::pressing;
-                button_press_samples = 1;
-                connected_on_press = bt_is_connected();
-                clear_allowed = !connected_on_press;
+                gesture_since_ms = now;
+                if (bt_is_connected()) clear_allowed = false;
+            } else if (gesture == Gesture::waiting && elapsed >= CLICK_WINDOW_MS) {
+                const int clicks = button_click_count;
+                button_click_count = 0;
+                gesture = Gesture::idle;
+                button_dispatch(clicks);
             }
             break;
-        case Gesture::pressing: // PRESSING - counting samples for hold
+        case Gesture::pressing:
             if (pressed) {
-                ++button_press_samples;
                 if (bt_is_connected()) clear_allowed = false;
-                if (button_press_samples >= CHECK_SAMPLES && !clear_allowed) {
+                if (elapsed >= CHECK_MS && !clear_allowed) {
                     button_click_count = 0;
                     gesture = Gesture::held;
                     rate_show();
-                } else if (button_press_samples >= CLEAR_SAMPLES) {
+                } else if (elapsed >= CLEAR_MS) {
                     button_click_count = 0;
                     gesture = Gesture::held;
                     bt_bootsel_hold_action();
                 }
             } else {
-                if (button_press_samples >= CHECK_SAMPLES) {
+                if (elapsed >= CHECK_MS) {
                     button_click_count = 0;
                     gesture = Gesture::idle;
                     break;
@@ -129,27 +141,11 @@ void button_check() {
                 // wait to see whether more clicks follow
                 button_click_count++;
                 gesture = Gesture::waiting;
-                button_wait_samples = 0;
+                gesture_since_ms = now;
             }
             break;
         case Gesture::held: // HELD - hold already fired, wait for release
-            if (!pressed) {
-                gesture = Gesture::idle;
-                button_press_samples = 0;
-            }
-            break;
-        case Gesture::waiting: // WAIT - released; watch for the next press inside the window
-            if (pressed) {
-                gesture = Gesture::pressing;
-                button_press_samples = 1;
-                clear_allowed = !bt_is_connected();
-            } else if (++button_wait_samples >= CLICK_WINDOW_SAMPLES) {
-                int clicks = button_click_count;
-                button_click_count = 0;
-                gesture = Gesture::idle;
-                button_press_samples = 0;
-                button_dispatch(clicks);
-            }
+            if (!pressed) gesture = Gesture::idle;
             break;
     }
 }
