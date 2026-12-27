@@ -48,10 +48,16 @@ static bool plug_headset = false;
 static bool mic_active = false; // host has opened the mic IN interface (alt != 0)
 alignas(8) static uint32_t audio_core1_stack[7000];
 static semaphore_t codec_work;
+static std::atomic<bool> reset_pending{false};
+
+bool __not_in_flash_func(audio_reset_pending)() {
+    return reset_pending.load();
+}
 
 // Only core 0 -> core 1 queues need a wakeup. Publish the frame first so
 // a wake arriving between the last empty check and the wait is retained.
 bool __not_in_flash_func(codec_enqueue)(queue_t *queue, const void *frame) {
+    if (reset_pending) return false;
     if (queue_is_full(queue)) queue_try_remove(queue, nullptr);
     if (!queue_try_add(queue, frame)) return false;
     sem_release(&codec_work);
@@ -176,6 +182,23 @@ static void __not_in_flash_func(audio_send_haptics_only)(const uint8_t *haptics)
 #define SILENCE_LEVEL 2
 static uint64_t audio_active_until_us = 0;
 static uint64_t speaker_active_until_us = 0;
+static bool mic_clock_running = false;
+static uint audio_buf_pos = 0;
+static int haptic_buf_pos = 0;
+
+void audio_disconnect() {
+    // Core 0 owns the partially filled USB blocks. Core 1 clears the queues
+    // after publishing any codec result that was in flight at disconnect.
+    reset_pending = true;
+    mic_clock_running = false;
+    audio_buf_pos = haptic_buf_pos = 0;
+    audio_active_until_us = speaker_active_until_us = 0;
+    resampler.Reset();
+    mic_elastic_reset();
+    ds4::reset_audio_buffers();
+    sem_release(&codec_work);
+}
+
 static inline bool speaker_wanted() {
     return time_us_64() <= speaker_active_until_us;
 }
@@ -223,6 +246,7 @@ void __not_in_flash_func(audio_bt_task)() {
 }
 
 void __not_in_flash_func(audio_loop)() {
+    if (reset_pending) return;
     const bool mic_enabled = mic_active;
 
     // Mic: one 1 ms slice per millisecond of the dongle clock, which the
@@ -232,7 +256,6 @@ void __not_in_flash_func(audio_loop)() {
     // so about 20 ms of silence would go in every second. A slice is still
     // sent while the elastic buffer refills (silence then), which keeps the
     // stream alive for hosts such as macOS CoreAudio.
-    static bool mic_clock_running = false;
     static uint64_t mic_t0_us = 0;
     static uint64_t mic_slices = 0;
     if (mic_enabled) {
@@ -302,7 +325,6 @@ void __not_in_flash_func(audio_loop)() {
     const bool speaker_enabled = speaker_wanted();
 
     static audio_raw_element audio_buf{};
-    static uint audio_buf_pos = 0;
     WDL_ResampleSample *in_buf;
     int nframes = resampler.ResamplePrepare(frames, OUTPUT_CHANNELS, &in_buf);
 
@@ -332,7 +354,6 @@ void __not_in_flash_func(audio_loop)() {
     const int out_frames = resampler.ResampleOut(out_buf, nframes, nframes / 4, OUTPUT_CHANNELS);
 
     static int8_t haptic_buf[SAMPLE_SIZE];
-    static int haptic_buf_pos = 0;
 
     // 4. 转换为int8并缓冲，满64字节即组包发送
     for (int i = 0; i < out_frames; i++) {
@@ -456,6 +477,17 @@ static void __not_in_flash_func(mic_proc)() {
 // pass and service both directions before taking another frame of either.
 static void __no_inline_not_in_flash_func(drain_codec_queues)() {
     while (true) {
+        if (reset_pending) {
+            for (auto *queue : {&audio_fifo, &mic_fifo, &audio_spk_fifo, &mic_decode_fifo, &haptics_fifo}) {
+                while (queue_try_remove(queue, nullptr)) {}
+            }
+            ds4::clear_codec_queues();
+            resampler_audio.Reset();
+            if (encoder) opus_encoder_ctl(encoder, OPUS_RESET_STATE);
+            if (decoder) opus_decoder_ctl(decoder, OPUS_RESET_STATE);
+            reset_pending = false;
+            return;
+        }
         const auto active = model.load();
         if (active == Model::ds4) {
             if (!ds4::codec_step()) return;

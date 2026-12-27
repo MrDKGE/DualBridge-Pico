@@ -18,6 +18,8 @@ bool audio_headset_plugged();
 void jack_task();
 void audio_init();
 void audio_loop();
+void reset_audio_buffers();
+void clear_codec_queues();
 void codec_init();
 bool codec_step();
 void set_mic_active(bool);

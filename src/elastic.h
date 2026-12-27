@@ -7,6 +7,7 @@
 
 #include <cstdint>
 
+void mic_elastic_reset();
 // Decoded controller mic samples go in as they arrive.
 void mic_elastic_write(const int16_t *samples, int count);
 // Reads count mono samples; false while the buffer refills (send silence then).

@@ -9,6 +9,8 @@
 #include "pico/util/queue.h"
 
 bool codec_enqueue(queue_t *queue, const void *frame);
+void audio_disconnect();
+bool audio_reset_pending();
 void audio_init();
 void audio_loop();
 void core1_entry();

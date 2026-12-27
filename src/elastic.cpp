@@ -105,6 +105,13 @@ struct Elastic {
 // only has to follow ppm-level drift.
 static Elastic<1, 6144> mic{.target = 2400, .kp_ppb = 100, .ti_s = 60};
 
+void mic_elastic_reset() {
+    mic.wr = mic.rd = 0;
+    mic.running = false;
+    mic.step = ONE_Q32;
+    mic.integ_q16 = 0;
+}
+
 void __not_in_flash_func(mic_elastic_write)(const int16_t *samples, int count) {
     mic.push(samples, count);
 }

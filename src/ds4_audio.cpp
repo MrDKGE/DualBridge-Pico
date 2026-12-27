@@ -23,6 +23,7 @@
 #include "tusb.h"
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include "utils.h"
 #include "pico/time.h"
 #include "pico/util/queue.h"
@@ -82,6 +83,22 @@ static mic_pcm_block mic_cur;
 static uint16_t mic_cur_pos = 0; // samples consumed from mic_cur
 static bool mic_cur_valid = false;
 static volatile bool mic_streaming = false; // jitter buffer filled, consuming
+static uint block_pos = 0;
+
+void reset_audio_buffers() {
+    block_pos = 0;
+    mic_streaming = false;
+    mic_cur_valid = false;
+}
+
+void clear_codec_queues() {
+    for (auto *queue : {&audio_fifo, &mic_sbc_fifo, &sbc_fifo, &mic_pcm_fifo}) {
+        while (queue_try_remove(queue, nullptr)) {}
+    }
+    // Queue removal alone leaves filter history in the SBC encoder.
+    // This runs on core 1 between frames, with new audio gated off.
+    codec_init();
+}
 
 void set_headset(bool state) {
     plug_headset = state;
@@ -184,7 +201,7 @@ extern "C" bool __not_in_flash_func(tud_audio_tx_done_isr)(uint8_t rhport, uint1
                                                            uint8_t func_id, uint8_t ep_in,
                                                            uint8_t cur_alt_setting) {
     (void) rhport;
-    if (!is4()) return true;
+    if (!is4() || audio_reset_pending()) return true;
     (void) n_bytes_sent;
     (void) func_id;
     (void) ep_in;
@@ -226,7 +243,7 @@ extern "C" bool __not_in_flash_func(tud_audio_tx_done_isr)(uint8_t rhport, uint1
 
 void __not_in_flash_func(audio_loop)() {
     // Ensure core1 has initialized the encoder before we process audio
-    if (!core1_ready) return;
+    if (!core1_ready || audio_reset_pending()) return;
 
     audio_bt_task();
 
@@ -248,7 +265,6 @@ void __not_in_flash_func(audio_loop)() {
     if (!tud_audio_available()) return;
 
     static pcm_block block{};
-    static uint block_pos = 0; // int16 samples filled so far
 
     int16_t raw[128];
     const uint32_t bytes_read = tud_audio_read(raw, sizeof(raw));
@@ -338,6 +354,7 @@ static void __not_in_flash_func(speaker_proc)() {
 }
 
 void codec_init() {
+    core1_ready = false;
     // The instance vtable is shared; this core has its context.
     sbc_encoder = btstack_sbc_encoder_bluedroid_init_instance(&sbc_encoder_ctx);
     const uint8_t status = sbc_encoder->configure(

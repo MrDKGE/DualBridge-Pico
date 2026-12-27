@@ -74,7 +74,9 @@ def check_codec_wake():
     byte("_ZN3ds4L11core1_readyE", 1)
     # SDK semaphore_t and queue_t with zeroed software spinlocks in SRAM.
     cpu.mem_write(sem, struct.pack("<Ihh", BUF + 256, 0, 1))
-    for i, queue in enumerate(ds4 + ds5):
+    outputs = tuple(sym[name] for name in ("_ZN3ds48sbc_fifoE", "_ZN3ds4L12mic_pcm_fifoE",
+                                           "audio_spk_fifo", "mic_decode_fifo", "haptics_fifo"))
+    for i, queue in enumerate(ds4 + ds5 + outputs):
         cpu.mem_write(queue, struct.pack("<IIHHHH", BUF + 260 + i * 4, BUF + 300 + i * 16, 0, 0, 4, 3))
 
     def permits():
@@ -114,9 +116,54 @@ def check_codec_wake():
     call(drain)
     assert seen == list(ds5) and permits() == 0
     cpu.hook_del(hook)
-    for queue in ds4 + ds5:
+
+    # Disconnect with DualSense audio queued. Only the new pad's mic should run.
+    assert call(enqueue, ds5[0], BUF) == 1
+    select(0, 1)
+    call("_Z16audio_disconnectv")
+    assert call(enqueue, ds4[1], BUF) == 0
+    call("sem_acquire_blocking", sem)
+    call(drain)
+    assert call("queue_try_remove", ds5[0], BUF) == 0
+    select(DS4, 1)
+    seen.clear()
+    hook = mock("queue_try_remove", consume)
+    assert call(enqueue, ds4[1], BUF) == 1
+    call("sem_acquire_blocking", sem)
+    call(drain)
+    assert seen == [ds4[1]] and permits() == 0
+    cpu.hook_del(hook)
+
+    # Use full-size rings and the real SBC encoder to detect filter history
+    # leaking into the first silent block of the next controller session.
+    pcm, sbc = ds4[0], outputs[0]
+    cpu.mem_write(pcm, struct.pack("<IIHHHH", BUF + 260, BUF + 4096, 0, 0, 512, 3))
+    cpu.mem_write(sbc, struct.pack("<IIHHHH", BUF + 276, BUF + 8192, 0, 0, 112, 3))
+    call("_ZN3ds410codec_initEv")
+
+    def encode(block):
+        cpu.mem_write(BUF + 512, block)
+        assert call(enqueue, pcm, BUF + 512)
+        call("sem_acquire_blocking", sem)
+        call(drain)
+        assert call("queue_try_remove", sbc, BUF + 1024)
+        return bytes(cpu.mem_read(BUF + 1024, 112))
+
+    silence = bytes(512)
+    baseline = encode(silence)
+    assert baseline[:3] == b"\x9c\x75\x19"
+    assert encode(struct.pack("<hh", 25000, -25000) * 128) != baseline
+    select(0, 1)
+    call("_Z16audio_disconnectv")
+    call("sem_acquire_blocking", sem)
+    call(drain)
+    select(DS4, 1)
+    assert encode(silence) == baseline, "SBC history survived disconnect"
+    print("DS4: first silent SBC frame after reconnect matches cold start")
+
+    for queue in ds4 + ds5 + outputs:
         cpu.mem_write(queue, bytes(16))
-    cpu.mem_write(sem, bytes(8))
+    # Keep the semaphore initialized for the disconnect tests below.
     byte("_ZN3ds4L11core1_readyE", 0)
     print("DS4 and DS5: codec wake, burst draining and handoff OK")
 
@@ -362,10 +409,20 @@ def check_handoff():
                  "gap_inquiry_start", "gap_inquiry_stop", "gap_request_security_level",
                  "hci_send_cmd", "tud_disconnect", "l2cap_create_channel", "sdp_client_query_uuid16"):
         observe(name)
-    for name in ("tud_suspended", "cyw43_arch_gpio_put", "queue_try_remove",
+    for name in ("tud_suspended", "cyw43_arch_gpio_put",
                  "l2cap_send", "l2cap_get_remote_mtu_for_local_cid", "hci_usable_acl_packet_types"):
         mock(name, lambda a, b: 0)
     mock("l2cap_can_send_packet_now", lambda a, b: 1)
+
+    # Use the real queue removal code during disconnect. No payload storage
+    # is needed for discarded frames. Seed both directions on each handoff.
+    audio_queues = {
+        DS4: ("_ZN3ds410audio_fifoE", "_ZN3ds4L12mic_sbc_fifoE",
+              "_ZN3ds48sbc_fifoE", "_ZN3ds4L12mic_pcm_fifoE"),
+        DS5: ("audio_fifo", "mic_fifo", "audio_spk_fifo", "mic_decode_fifo", "haptics_fifo"),
+    }
+    for i, name in enumerate(audio_queues[DS4] + audio_queues[DS5] + ("send_fifo",)):
+        cpu.mem_write(sym[name], struct.pack("<IIHHHH", BUF + 512 + 4 * i, 0, 0, 0, 4, 3))
 
     click, poll = "_Z23bt_bootsel_click_actionv", "_Z10probe_taskv"
     ds4, ds5 = bytes(range(1, 7)), bytes(range(7, 13))
@@ -382,10 +439,20 @@ def check_handoff():
             call("_Z12button_checkv")
 
     def switch(handle):
+        pad = cpu.mem_read(sym["model"], 1)[0]
+        for name in audio_queues[pad]:
+            cpu.mem_write(sym[name] + 8, struct.pack("<HH", 2, 0))
         button(True)
         button(False, 6)
         assert events[-1] == ("gap_disconnect", handle)
         event(hci, 0x05, struct.pack("<BHB", 0, handle, 0x16))  # disconnect complete
+        sem = sym["_ZL10codec_work"]
+        assert cpu.mem_read(sem + 4, 2) == b"\x01\x00", "disconnect must wake the codec worker"
+        call("sem_acquire_blocking", sem)
+        call("_ZL18drain_codec_queuesv")
+        for name in audio_queues[pad]:
+            write, read = struct.unpack("<HH", cpu.mem_read(sym[name] + 8, 4))
+            assert write == read, name
         assert ("gap_connectable_control", 1) in events
         assert not any(name == "gap_inquiry_start" for name, _ in events)
         events.clear()
