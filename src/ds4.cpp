@@ -70,7 +70,7 @@ void begin() {
     usb_audio_reset_volume_sync();
     get_feature_data(0xA3);
     get_feature_data(0x06);
-    ds4_set_led(0xff,0xd7,0);
+    ds4_set_led(idle_lightbar_level, idle_lightbar_level, idle_lightbar_level);
     ds4_set_volume(0x50,0x50,0x50);
 }
 void output(const uint8_t *p, uint16_t n) {

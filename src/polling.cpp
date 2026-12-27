@@ -17,7 +17,6 @@ constexpr Rate rates[] = {
     {1, {255, 0, 0}}, // 1000 Hz
 };
 constexpr unsigned ticks_per_second = 10;
-constexpr unsigned display_ticks = 5 * ticks_per_second;
 
 static_assert(std::size(rates) == rate_count);
 uint8_t mode = default_rate;
@@ -57,6 +56,13 @@ bool paint(Color color, bool restore = false) {
     set_color(state, color);
     return update_state(state);
 }
+
+void show_rate(unsigned seconds) {
+    if (model == Model::probing) return;
+    restoring = false;
+    remaining = seconds * ticks_per_second;
+    paint(selected().color);
+}
 }
 
 void rate_init() {
@@ -76,17 +82,18 @@ void rate_cycle() {
 }
 
 void rate_reset() {
-    saved_color = {255, 215, 0};
+    saved_color = {idle_lightbar_level, idle_lightbar_level, idle_lightbar_level};
     remaining = 0;
     restoring = false;
     flash_on = flash_off = 0;
 }
 
 void rate_show() {
-    if (model == Model::probing) return;
-    restoring = false;
-    remaining = display_ticks;
-    paint(selected().color);
+    show_rate(4);
+}
+
+void rate_show_on_connect() {
+    show_rate(6);
 }
 
 void rate_tick() {

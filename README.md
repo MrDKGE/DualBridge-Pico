@@ -38,7 +38,7 @@ On [DualSense](https://www.playstation.com/en-us/support/hardware/pair-dualsense
 
 ## USB polling rate
 
-All controllers share the rate saved on the Pico. The lightbar shows the rate for five seconds on connection and whenever you check or change it.
+All controllers share the rate saved on the Pico. The lightbar shows a steady rate color for six seconds on connection and four seconds when you check or change the rate. It then returns to dim white or the color set by your game.
 
 | 🟢 Green | 🔵 Blue | 🔴 Red |
 | --- | --- | --- |

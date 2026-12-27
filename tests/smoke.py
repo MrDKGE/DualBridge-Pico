@@ -324,6 +324,17 @@ def check_volume():
     print("DualSense: speaker, headphone and microphone volume limits OK")
 
 
+def check_rate_duration(model, mode, restore, seconds):
+    offset = 8 if model == DS4 else 48
+    for tick in range(seconds * 10):
+        assert sent[-1][offset:offset + 3] == COLORS[mode]
+        count = len(sent)
+        call("_Z9rate_tickv")
+        if (tick + 1) % 10 == 0:
+            assert len(sent) == count + 1
+    assert sent[-1][offset:offset + 3] == restore
+
+
 def check_display(model, mode):
     select(0, mode)
     sent.clear()
@@ -337,8 +348,8 @@ def check_display(model, mode):
     else:
         packet(1, b"\xa3\x20" + bytes(63))
     assert cpu.mem_read(sym["model"], 1) == bytes([model])
-    offset = 8 if model == DS4 else 48
-    assert sent[-1][offset:offset + 3] == COLORS[mode]
+    check_rate_duration(model, mode, bytes([32, 32, 32]), 6)
+    call("_Z9rate_showv")
     data = bytearray(47)
     data[2:4] = b"xy"
     if model == DS4:
@@ -353,21 +364,16 @@ def check_display(model, mode):
     call("_Z15rate_filter_ds4Ph" if model == DS4 else "_Z11rate_filterR12SetStateData", BUF)
     assert cpu.mem_read(BUF + rgb, 3) == COLORS[mode]
     assert cpu.mem_read(BUF + 2, 2) == b"xy"
-    for _ in range(49):
-        call("_Z9rate_tickv")
-    assert sent[-1][offset:offset + 3] == COLORS[mode]
-    call("_Z9rate_tickv")
-    assert sent[-1][offset:offset + 3] == b"abc"
+    check_rate_duration(model, mode, b"abc", 4)
     if model == DS4:
         assert sent[-1][11:13] == bytes([5, 12])
-    call("_Z9rate_showv")
-    assert sent[-1][offset:offset + 3] == COLORS[mode]
-    print(f"Model {model}: automatic display, restore and manual check OK at {1000 // INTERVALS[mode]} Hz")
+    print(f"Model {model}: 6s on connect, 4s on check and restore OK at {1000 // INTERVALS[mode]} Hz")
 
 
 def check_settings(model):
     global flash_ok
     select(model, 1)
+    call("_Z10rate_resetv")
     for flash_ok, expected in [(False, 1), (True, 2), (True, 0), (True, 1)]:
         sent.clear()
         call("_Z10rate_cyclev")
@@ -375,6 +381,7 @@ def check_settings(model):
         if not flash_ok:
             assert not sent
             continue
+        check_rate_duration(model, expected, bytes([32, 32, 32]), 4)
         record = cpu.mem_read(SETTINGS, 12)
         assert struct.unpack("<III", record) == (0x33524244, expected, zlib.crc32(record[:8]))
         byte(MODE, 0)

@@ -772,7 +772,7 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                 ds4::begin();
                 rate_reset();
                 usb_reconnect();
-                rate_show();
+                rate_show_on_connect();
             }
             bt_data_callback(INTERRUPT, packet, size);
             track_activity(packet, size);
@@ -799,8 +799,7 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                         .LightBrightness = LightBrightness::Bright,
                     };
                     state.AllowLedColor = 1;
-                    state.LedRed = 255;
-                    state.LedGreen = 215;
+                    state.LedRed = state.LedGreen = state.LedBlue = idle_lightbar_level;
                     update_state(state);
 
                     // Re-arm controller mic streaming for the new link. The 0x32
@@ -812,7 +811,7 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
 
                     is_dse = packet[23] == 0x44;
                     usb_reconnect();
-                    rate_show();
+                    rate_show_on_connect();
                 }
             }
 
