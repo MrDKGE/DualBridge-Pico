@@ -6,7 +6,9 @@
 #define DS5_BRIDGE_AUDIO_H
 
 #include <cstdint>
+#include "pico/util/queue.h"
 
+bool codec_enqueue(queue_t *queue, const void *frame);
 void audio_init();
 void audio_loop();
 void core1_entry();

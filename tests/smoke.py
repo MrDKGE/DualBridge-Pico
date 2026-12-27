@@ -51,7 +51,7 @@ def mock(name, fn):
         machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
 
     address = sym[name] & ~1
-    cpu.hook_add(UC_HOOK_CODE, intercept, begin=address, end=address)
+    return cpu.hook_add(UC_HOOK_CODE, intercept, begin=address, end=address)
 
 
 def byte(name, value):
@@ -61,6 +61,64 @@ def byte(name, value):
 def select(model, mode):
     byte("model", model)
     byte(MODE, mode)
+
+
+def check_codec_wake():
+    # Run before the radio mocks so queue_try_add and the SDK semaphore
+    # execute in the ELF. Use tiny test frames and stub out codec processing.
+    sem = sym["_ZL10codec_work"]
+    enqueue = "_Z13codec_enqueueP7queue_tPKv"
+    drain = "_ZL18drain_codec_queuesv"
+    ds4 = (sym["_ZN3ds410audio_fifoE"], sym["_ZN3ds4L12mic_sbc_fifoE"])
+    ds5 = (sym["audio_fifo"], sym["mic_fifo"])
+    byte("_ZN3ds4L11core1_readyE", 1)
+    # SDK semaphore_t and queue_t with zeroed software spinlocks in SRAM.
+    cpu.mem_write(sem, struct.pack("<Ihh", BUF + 256, 0, 1))
+    for i, queue in enumerate(ds4 + ds5):
+        cpu.mem_write(queue, struct.pack("<IIHHHH", BUF + 260 + i * 4, BUF + 300 + i * 16, 0, 0, 4, 3))
+
+    def permits():
+        return int.from_bytes(cpu.mem_read(sem + 4, 2), "little")
+
+    seen = []
+
+    def consume(queue, dest):
+        # Advance the ring, then report no data to skip actual SBC/Opus calls.
+        seen.append(queue)
+        read = int.from_bytes(cpu.mem_read(queue + 10, 2), "little")
+        cpu.mem_write(queue + 10, struct.pack("<H", (read + 1) % 4))
+        return 0
+
+    hook = mock("queue_try_remove", consume)
+    for pad, (speaker, mic) in ((DS4, ds4), (DS5, ds5)):
+        select(pad, 1)
+        for burst in ([mic], [speaker], [speaker, speaker, mic]):
+            assert permits() == 0
+            for queue in burst:
+                assert call(enqueue, queue, BUF) == 1
+            assert permits() == 1
+            call("sem_acquire_blocking", sem)
+            seen.clear()
+            call(drain)
+            assert seen == (burst if len(burst) == 1 else [speaker, mic, speaker])
+            assert permits() == 0
+    # A second frame arriving after wake leaves one extra permit, not
+    # a second copy of either frame.
+    seen.clear()
+    assert call(enqueue, ds5[0], BUF) == 1
+    call("sem_acquire_blocking", sem)
+    assert call(enqueue, ds5[1], BUF) == 1
+    call(drain)
+    assert seen == list(ds5) and permits() == 1
+    call("sem_acquire_blocking", sem)
+    call(drain)
+    assert seen == list(ds5) and permits() == 0
+    cpu.hook_del(hook)
+    for queue in ds4 + ds5:
+        cpu.mem_write(queue, bytes(16))
+    cpu.mem_write(sem, bytes(8))
+    byte("_ZN3ds4L11core1_readyE", 0)
+    print("DS4 and DS5: codec wake, burst draining and handoff OK")
 
 
 def capture(queue, ptr):
@@ -106,6 +164,7 @@ for key in ["__wrap_puts", "__wrap_printf", "puts", "printf", "stdio_puts", "std
 
 mock("_Znwj", allocate)
 mock("flash_safe_execute", flash_execute)
+check_codec_wake()
 mock("queue_try_add", capture)
 call("_GLOBAL__sub_I_bt_inquiring")
 # Avoid rehashing, which otherwise needs the RP2350 double coprocessor.

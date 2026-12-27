@@ -20,6 +20,7 @@
 #include "utils.h"
 #include "pico/multicore.h"
 #include "pico/flash.h"
+#include "pico/sem.h"
 #include "pico/util/queue.h"
 #include "elastic.h"
 #include "pico/time.h"
@@ -46,6 +47,17 @@ static uint8_t packetCounter;
 static bool plug_headset = false;
 static bool mic_active = false; // host has opened the mic IN interface (alt != 0)
 alignas(8) static uint32_t audio_core1_stack[7000];
+static semaphore_t codec_work;
+
+// Only core 0 -> core 1 queues need a wakeup. Publish the frame first so
+// a wake arriving between the last empty check and the wait is retained.
+bool __not_in_flash_func(codec_enqueue)(queue_t *queue, const void *frame) {
+    if (queue_is_full(queue)) queue_try_remove(queue, nullptr);
+    if (!queue_try_add(queue, frame)) return false;
+    sem_release(&codec_work);
+    return true;
+}
+
 queue_t audio_fifo; // raw pcm data
 queue_t mic_fifo;
 queue_t mic_decode_fifo;
@@ -304,10 +316,7 @@ void __not_in_flash_func(audio_loop)() {
             audio_buf.data[audio_buf_pos++] = raw[i * INPUT_CHANNELS] / 32768.0f;
             audio_buf.data[audio_buf_pos++] = raw[i * INPUT_CHANNELS + 1] / 32768.0f;
             if (audio_buf_pos == 512 * 2) {
-                if (queue_is_full(&audio_fifo)) {
-                    queue_try_remove(&audio_fifo, NULL);
-                }
-                if (!queue_try_add(&audio_fifo, &audio_buf)) {
+                if (!codec_enqueue(&audio_fifo, &audio_buf)) {
                     printf("[Audio] Warning: audio_fifo add failed\n");
                 }
                 audio_buf_pos = 0;
@@ -368,6 +377,7 @@ void audio_init() {
     queue_init(&mic_decode_fifo, sizeof(mic_decode_element), 8);
     queue_init(&audio_fifo, sizeof(audio_raw_element), 2);
     queue_init(&audio_spk_fifo, sizeof(audio_spk_element), 2);
+    sem_init(&codec_work, 0, 1);
     multicore_launch_core1_with_stack(core1_entry, audio_core1_stack, sizeof(audio_core1_stack));
 }
 
@@ -442,6 +452,25 @@ static void __not_in_flash_func(mic_proc)() {
     queue_try_add(&mic_decode_fifo, &decode_element);
 }
 
+// A single permit covers a whole burst. Recheck the controller on each
+// pass and service both directions before taking another frame of either.
+static void __no_inline_not_in_flash_func(drain_codec_queues)() {
+    while (true) {
+        const auto active = model.load();
+        if (active == Model::ds4) {
+            if (!ds4::codec_step()) return;
+        } else if (active == Model::ds5) {
+            const bool speaker = !queue_is_empty(&audio_fifo);
+            const bool mic = !queue_is_empty(&mic_fifo);
+            if (!speaker && !mic) return;
+            if (speaker) speaker_proc();
+            if (mic) mic_proc();
+        } else {
+            return;
+        }
+    }
+}
+
 void __not_in_flash_func(core1_entry)() {
     // Register core1 as a flash-safe victim so core0's flash_safe_execute() really
     // parks this core while flash is accessed, instead of letting it fault on XIP.
@@ -475,22 +504,8 @@ void __not_in_flash_func(core1_entry)() {
 
     ds4::codec_init();
     while (true) {
-        // Both codecs share core 1. Back off when neither queue has work.
-        bool work_done = false;
-        const auto active = model.load();
-        if (active == Model::ds4) {
-            work_done = ds4::codec_step();
-        } else if (active == Model::ds5) {
-            if (queue_get_level(&audio_fifo)) {
-                speaker_proc();
-                work_done = true;
-            }
-            if (queue_get_level(&mic_fifo)) {
-                mic_proc();
-                work_done = true;
-            }
-        }
-        if (!work_done) sleep_us(10);
+        sem_acquire_blocking(&codec_work);
+        drain_codec_queues();
     }
 }
 
@@ -502,8 +517,5 @@ void __not_in_flash_func(mic_add_queue)(uint8_t *data, uint16_t len) {
     if (len < MIC_OPUS_SIZE) return;
     static mic_element mic_packet{};
     memcpy(mic_packet.data, data, MIC_OPUS_SIZE);
-    if (queue_is_full(&mic_fifo)) {
-        queue_try_remove(&mic_fifo, NULL);
-    }
-    queue_try_add(&mic_fifo, &mic_packet);
+    codec_enqueue(&mic_fifo, &mic_packet);
 }

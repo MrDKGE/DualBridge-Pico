@@ -18,6 +18,7 @@
  */
 
 #include "dual.h"
+#include "audio.h"
 #include "bt.h"
 #include "tusb.h"
 #include <cstdio>
@@ -121,10 +122,7 @@ void __not_in_flash_func(audio_mic_bt_data)(const uint8_t *data, uint16_t len) {
         // 29), not just the syncword: a lone 0x9C also occurs inside SBC
         // payloads and a misaligned frame wedges the decoder.
         if (data[i] != 0x9C || data[i + 1] != 0x31 || data[i + 2] != 0x1D) continue;
-        if (queue_is_full(&mic_sbc_fifo)) {
-            queue_try_remove(&mic_sbc_fifo, NULL);
-        }
-        queue_try_add(&mic_sbc_fifo, data + i);
+        codec_enqueue(&mic_sbc_fifo, data + i);
 #if ENABLE_VERBOSE
         frames++;
 #endif
@@ -260,10 +258,7 @@ void __not_in_flash_func(audio_loop)() {
         block.data[block_pos++] = raw[i];
         if (block_pos == SBC_FRAME_SAMPLES * 2) {
             block_pos = 0;
-            if (queue_is_full(&audio_fifo)) {
-                queue_try_remove(&audio_fifo, NULL);
-            }
-            if (!queue_try_add(&audio_fifo, &block)) {
+            if (!codec_enqueue(&audio_fifo, &block)) {
                 printf("[Audio] Warning: audio_fifo add failed\n");
             }
         }
