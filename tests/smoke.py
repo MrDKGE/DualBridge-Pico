@@ -281,6 +281,7 @@ def check_handoff():
     hci = next(k for k in sym if k.startswith("_ZL") and "hci_packet_handler" in k)
     events = []
     now = 100
+    hci_status = 0
 
     def timer(a, b):
         cpu.reg_write(UC_ARM_REG_R1, 0)
@@ -294,7 +295,7 @@ def check_handoff():
     def observe(name):
         def record(a, b):
             events.append((name, a))
-            return 0
+            return hci_status if name == "hci_send_cmd" else 0
         mock(name, record)
 
     mock("time_us_64", timer)
@@ -330,7 +331,7 @@ def check_handoff():
         assert not any(name == "gap_inquiry_start" for name, _ in events)
         events.clear()
 
-    def connect(addr, handle, pad, pairing=False, early_input=False):
+    def open_hid(addr, handle, pairing):
         event(hci, 0x03, struct.pack("<BH", 0, handle) + addr + b"\x01\x00")
         assert ("gap_request_security_level", handle) in events
         call(click)  # second tap while the HID channels are still opening
@@ -341,6 +342,9 @@ def check_handoff():
             event(handler, 0x70, b"\0" + addr + struct.pack("<HHH", handle, psm, cid) + bytes(12))
         assert sum(name == "l2cap_create_channel" for name, _ in events) == (2 if pairing else 0)
         assert not any(name == "hci_send_cmd" for name, _ in events)
+
+    def connect(addr, handle, pad, pairing=False, early_input=False):
+        open_hid(addr, handle, pairing)
         packet(1, b"\xa3\x05" + bytes(range(40)))
         if pad == DS4:
             packet(2, b"\xa1\x11\xc0\0" + bytes(range(63)) + bytes(12))
@@ -537,6 +541,106 @@ def check_handoff():
             assert events == [("gap_inquiry_start", 30)], events
     print("SDP: DS4 v1/v2, DualSense and Edge accepted, unrelated devices rejected")
 
+    # Both HID channels open, but the pad never identifies itself. The
+    # shorter probe timeout fires before the connection watchdog.
+    call(click)
+    inquiry(ds5, b"DualSense", 0x2508)
+    event(hci, 0xdd, b"\0")
+    events.clear()
+    open_hid(ds5, 15, pairing=True)
+    events.clear()
+
+    def advance_probe(us):
+        nonlocal now
+        now += us
+        # time_reached reads RP2350 TIMER0 directly, bypassing time_us_64.
+        cpu.mem_write(0x400B0024, struct.pack("<II", now >> 32, now & 0xffffffff))
+        call(poll)
+
+    for delay in (200_000, 700_000, 700_000, 699_999):
+        advance_probe(delay)
+        assert not events, events
+    advance_probe(1)
+    assert events == [("gap_disconnect", 15)], events
+    event(hci, 0x05, struct.pack("<BHB", 0, 15, 0x16))
+    events.clear()
+    advance_probe(4_999_999)
+    assert not events, events
+    advance_probe(1)
+    call(poll)
+    assert events == [("gap_inquiry_start", 30)], events
+    events.clear()
+    print("Bluetooth: identification timeout restarts discovery after five seconds OK")
+
+    for pairing, timeout in ((True, 30_000_000), (False, 10_000_000)):
+        if pairing:
+            call(click)
+            inquiry(ds5, b"DualSense", 0x2508)
+            events.clear()
+            hci_status = 0x0c  # command disallowed while HCI is busy
+            event(hci, 0xdd, b"\0")
+            hci_status = 0
+            now += 9_999
+            call(poll)
+            assert events == [("hci_send_cmd", sym["hci_create_connection"])]
+            now += 1
+            call(poll)
+            assert events == [("hci_send_cmd", sym["hci_create_connection"])] * 2
+            events.clear()
+            connect(ds5, 15, DS5, pairing=True)  # identified, no state report
+        else:
+            event(hci, 0x04, ds5 + request)
+            event(hci, 0x03, struct.pack("<BH", 0, 15) + ds5 + b"\x01\0")
+            events.clear()  # stalled before HID opens
+        now += timeout - 1
+        call(poll)
+        assert not events, events
+        now += 1
+        call(poll)
+        call(poll)
+        assert events == [("gap_disconnect", 15)], events
+        event(hci, 0x05, struct.pack("<BHB", 0, 15, 0x16))
+        events.clear()
+    print("Bluetooth: busy command retry and pairing/reconnect watchdogs OK")
+
+    # A controller can reject a command after the host stack accepted it,
+    # or report a failed connection after a successful command status.
+    for rejected in (True, False):
+        if rejected:
+            call(click)
+        inquiry(ds5, b"DualSense", 0x2508)
+        event(hci, 0xdd, b"\0")
+        assert ("hci_send_cmd", sym["hci_create_connection"]) in events
+        events.clear()
+        event(hci, 0x0f, bytes([0x0c if rejected else 0, 1, 5, 4]))
+        if not rejected:
+            event(hci, 0x03, b"\x04\0\0" + ds5 + b"\x01\0")
+        now += 4_999_999
+        call(poll)
+        assert not events, events
+        now += 1
+        call(poll)
+        call(poll)
+        assert events == [("gap_inquiry_start", 30)], events
+    print("Bluetooth: asynchronous pairing failures restart discovery OK")
+
+    # A paired DS4 interrupts a pending DualSense retry, then fails to connect.
+    # Drop the old retry but keep discovery available for the DualSense.
+    inquiry(ds5, b"DualSense", 0x2508)
+    hci_status = 0x0c
+    event(hci, 0xdd, b"\0")
+    hci_status = 0
+    event(hci, 0x04, ds4 + request)
+    events.clear()
+    now += 10_000
+    call(poll)
+    assert not events, events
+    event(hci, 0x03, b"\x04\0\0" + ds4 + b"\x01\0")
+    now += 5_000_000
+    call(poll)
+    call(poll)
+    assert events == [("gap_inquiry_start", 30)], events
+    print("Bluetooth: failed reconnect after interrupted pairing resumes discovery OK")
 
 
 

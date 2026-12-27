@@ -62,6 +62,9 @@ static struct {
 bool bt_inquiring = false;
 static bool scan_after_disconnect = false;
 static uint64_t scan_due_us = 0;
+static uint64_t connect_retry_us = 0;
+static unsigned connect_retries = 0;
+static uint64_t setup_deadline_us = 0;
 static uint64_t input_deadline_us = 0;
 static absolute_time_t probe_due;
 static unsigned probe_attempt;
@@ -460,6 +463,28 @@ static void sdp_device_id_packet_handler(uint8_t packet_type, uint16_t channel, 
     }
 }
 
+static void pairing_failed() {
+    link_start = LinkStart::idle;
+    candidate_requires_sdp = false;
+    connect_retry_us = 0;
+    scan_due_us = time_us_64() + 5'000'000;
+}
+
+// Inquiry cancellation may still own the HCI command slot.
+static void connect_candidate() {
+    connect_retry_us = 0;
+    const auto status = hci_send_cmd(&hci_create_connection, current_device_addr,
+                                     hci_usable_acl_packet_types(), 0, 0, 0, 1);
+    // Limit retries to one second so a permanently busy stack cannot lock out discovery.
+    if (status == ERROR_CODE_COMMAND_DISALLOWED && connect_retries < 100) {
+        ++connect_retries;
+        connect_retry_us = time_us_64() + 10'000;
+    } else if (status != ERROR_CODE_SUCCESS && link_start == LinkStart::pairing &&
+               acl_handle == HCI_CON_HANDLE_INVALID) {
+        pairing_failed();
+    }
+}
+
 // With AFH channel assessment on, the CYW43 leaves the link for ~25 ms every 4 s.
 static void afh_assessment_off(btstack_timer_source_t *ts) {
     if (hci_send_cmd(&hci_write_afh_channel_assessment_mode, 0) == ERROR_CODE_SUCCESS) return;
@@ -532,11 +557,8 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             skip_rejected_candidate = false;
             if (link_start != LinkStart::candidate) break;
             link_start = LinkStart::pairing;
-            if (hci_send_cmd(&hci_create_connection, current_device_addr,
-                             hci_usable_acl_packet_types(), 0, 0, 0, 1) != ERROR_CODE_SUCCESS) {
-                link_start = LinkStart::idle;
-                candidate_requires_sdp = false;
-            }
+            connect_retries = 0;
+            connect_candidate();
             break;
         }
         case HCI_EVENT_COMMAND_STATUS: {
@@ -544,9 +566,8 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             const uint16_t opcode = hci_event_command_status_get_command_opcode(packet);
             printf("[HCI] CmdStatus %s(0x%04X) status=0x%02X\n", opcode_to_str(opcode), opcode, status);
             if (opcode == HCI_OPCODE_HCI_CREATE_CONNECTION && status != ERROR_CODE_SUCCESS &&
-                link_start == LinkStart::pairing) {
-                link_start = LinkStart::idle;
-                candidate_requires_sdp = false;
+                link_start == LinkStart::pairing && acl_handle == HCI_CON_HANDLE_INVALID) {
+                pairing_failed();
                 printf("[HCI] Create connection rejected\n");
             }
             if (opcode == HCI_OPCODE_HCI_INQUIRY) {
@@ -558,16 +579,26 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
         }
 
         case HCI_EVENT_CONNECTION_COMPLETE: {
-            if (acl_handle != HCI_CON_HANDLE_INVALID) break;
             const uint8_t status = hci_event_connection_complete_get_status(packet);
+            bd_addr_t conn_addr;
+            hci_event_connection_complete_get_bd_addr(packet, conn_addr);
+            const auto handle = hci_event_connection_complete_get_connection_handle(packet);
+            if (acl_handle != HCI_CON_HANDLE_INVALID) {
+                if (!status && handle != acl_handle) gap_disconnect(handle);
+                break;
+            }
+            // A paired pad may reconnect while we are still trying another address.
+            if (bd_addr_cmp(conn_addr, current_device_addr) != 0) {
+                if (status) break;
+                link_start = LinkStart::incoming;
+                candidate_requires_sdp = false;
+            }
+            connect_retry_us = 0;
             if (status == 0) {
-                const hci_con_handle_t handle = hci_event_connection_complete_get_connection_handle(packet);
-                bd_addr_t conn_addr;
-                hci_event_connection_complete_get_bd_addr(packet, conn_addr);
-
                 acl_handle = handle;
                 scan_due_us = 0;
                 if (link_start != LinkStart::pairing) link_start = LinkStart::incoming;
+                setup_deadline_us = time_us_64() + (link_start == LinkStart::pairing ? 30'000'000 : 10'000'000);
                 stop_discovery();
                 bd_addr_copy(current_device_addr, conn_addr);
                 printf("[HCI] ACL connected handle=0x%04X\n", handle);
@@ -587,6 +618,8 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                     // BTstack handles stored key replies and encryption.
                     gap_request_security_level(handle, LEVEL_2);
                 }
+            } else if (link_start == LinkStart::pairing) {
+                pairing_failed();
             } else {
                 link_start = LinkStart::idle;
                 candidate_requires_sdp = false;
@@ -648,6 +681,13 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             hci_event_connection_request_get_bd_addr(packet, addr);
             const auto type = static_cast<hci_link_type_t>(hci_event_connection_request_get_link_type(packet));
             if (!accept_incoming(addr, type)) break;
+            // A reconnect takes priority over discovery. Keep a fallback if
+            // it fails before ACL setup. A successful connection cancels it.
+            if (!scan_due_us && (bt_inquiring || link_start == LinkStart::candidate ||
+                                 link_start == LinkStart::pairing)) {
+                scan_due_us = time_us_64() + 5'000'000;
+            }
+            connect_retry_us = 0;
             skip_rejected_candidate = false;
             link_start = LinkStart::incoming;
             candidate_requires_sdp = false;
@@ -667,7 +707,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             link_start = LinkStart::idle;
             candidate_requires_sdp = false;
             acl_handle = HCI_CON_HANDLE_INVALID;
-            input_deadline_us = 0;
+            setup_deadline_us = input_deadline_us = 0;
             hid_control_cid = 0;
             hid_interrupt_cid = 0;
             if (is4()) ds4::set_mic_active(false);
@@ -1014,12 +1054,24 @@ void init_feature() {
 }
 
 void bt_note_input() {
+    // Early DualSense reports update USB state before feature 0x20 identifies
+    // the controller. Expire those inputs without cancelling setup recovery.
+    if (model != Model::probing) setup_deadline_us = 0;
     input_deadline_us = time_us_64() + 500'000;
 }
 
 void probe_task() {
     const auto now = time_us_64();
     if (scan_due_us && now >= scan_due_us) start_discovery();
+    if (connect_retry_us && now >= connect_retry_us && link_start == LinkStart::pairing)
+        connect_candidate();
+    if (setup_deadline_us && now >= setup_deadline_us) {
+        if (bt_disconnect()) {
+            setup_deadline_us = 0;
+            scan_after_disconnect = true;
+        }
+        return;
+    }
     if (input_deadline_us && now >= input_deadline_us) {
         input_deadline_us = 0;
         release_inputs();
@@ -1027,7 +1079,7 @@ void probe_task() {
     if (!hid_interrupt_cid || !hid_control_cid || model != Model::probing || !time_reached(probe_due)) return;
     if (++probe_attempt > 3) {
         probe_due = make_timeout_time_ms(1000);
-        bt_disconnect();
+        if (bt_disconnect()) scan_after_disconnect = true;
         return;
     }
     probe_due = make_timeout_time_ms(700);
